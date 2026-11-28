@@ -515,3 +515,72 @@ async def list_account_dialogs(
             break
 
     return results
+
+
+class PeerDirectory:
+    """Shared runtime peer cache and resolver bound to the personal MTProto client."""
+
+    def __init__(self, client: Any, cache: EntityWarmCache | None = None) -> None:
+        self._client = client
+        self._cache: EntityWarmCache | None = cache
+        self._resolved_by_id: dict[int, ResolvedPeer] = {}
+
+    @property
+    def cache(self) -> EntityWarmCache | None:
+        return self._cache
+
+    async def warm(self) -> EntityWarmCache:
+        """Warm dialogs and contacts cache from Telegram MTProto."""
+        self._cache = await warm_entity_cache(self._client)
+        self._resolved_by_id.clear()
+        return self._cache
+
+    async def ensure_cache(self) -> EntityWarmCache:
+        if self._cache is None:
+            return await self.warm()
+        return self._cache
+
+    async def resolve(self, spec: PeerSpec, *, refresh_on_miss: bool = True) -> ResolvedPeer:
+        """Resolve a `PeerSpec`, optionally refreshing dialogs once on cache miss."""
+        cache = await self.ensure_cache()
+        try:
+            peer = await resolve_peer(self._client, spec, cache)
+        except PeerResolutionError:
+            if not refresh_on_miss:
+                raise
+            cache = await self.warm()
+            peer = await resolve_peer(self._client, spec, cache)
+        self._resolved_by_id[peer.peer_id] = peer
+        return peer
+
+    async def resolve_peer_id(
+        self,
+        peer_id: int,
+        *,
+        use_cached: bool = True,
+        refresh_on_miss: bool = True,
+    ) -> ResolvedPeer:
+        """Resolve a canonical numeric peer ID using fast in-memory lookup when available."""
+        if use_cached and peer_id in self._resolved_by_id:
+            return self._resolved_by_id[peer_id]
+        spec = PeerSpec(kind=PeerSpecKind.PEER_ID, raw=str(peer_id), peer_id=peer_id)
+        return await self.resolve(spec, refresh_on_miss=refresh_on_miss)
+
+    def has_noforwards(self, peer_id: int) -> bool:
+        """Return True if the cached entity for `peer_id` has content protection enabled."""
+        if self._cache is None:
+            return False
+        raw = self._cache.entities_by_id.get(peer_id)
+        return bool(raw is not None and getattr(raw, "noforwards", False))
+
+    async def list_dialogs(
+        self,
+        search: str | None = None,
+        limit: int | None = None,
+    ) -> list[ResolvedPeer]:
+        """List personal-account dialogs and update the in-memory resolved peer cache."""
+        dialogs = await list_account_dialogs(self._client, search=search, limit=limit)
+        for peer in dialogs:
+            self._resolved_by_id[peer.peer_id] = peer
+        return dialogs
+
