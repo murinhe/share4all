@@ -1,13 +1,13 @@
-"""Typed configuration loading and peer specification parsing.
+"""Typed bootstrap configuration loading and peer specification parsing.
 
-Follows "Parse, Don't Validate": all environment variables, Telethon session
-options, and peer identifiers are parsed once at the boundary into immutable,
-validated domain objects.
+`.env` holds only MTProto/Bot authentication credentials, Telethon session
+settings, database path, and log level. Profiles, targets, source group, and
+per-profile forwarding options are persisted in SQLite (`share4all.storage`).
 """
 
 from __future__ import annotations
 
-import math
+import logging
 import os
 import re
 from collections.abc import Mapping
@@ -18,13 +18,27 @@ from pathlib import Path
 from dotenv import dotenv_values
 from telethon.sessions import StringSession
 
+logger = logging.getLogger(__name__)
+
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on", "sim", "s"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off", "nao", "não", "n"})
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+_LEGACY_ROUTING_VARS = (
+    "SOURCE_CHAT",
+    "SOURCE_CHATS",
+    "TARGET_CHAT",
+    "TARGET_CHATS",
+    "ONLY_LINKS",
+    "DROP_AUTHOR",
+    "ONLY_OWN_MESSAGES",
+    "FORWARD_DELAY_SECONDS",
+    "MAX_FLOOD_WAIT_SECONDS",
+)
 
 _INT_RE = re.compile(r"^-?\d+$")
 _PHONE_ALLOWED_RE = re.compile(r"^\+[\d\s().-]+$")
 _USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
+_BOT_TOKEN_RE = re.compile(r"^\d+:[A-Za-z0-9_-]{20,}$")
 _TME_INVITE_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/(?:\+|joinchat/)(?P<hash>[A-Za-z0-9_-]+)/?(?:\?.*)?$",
     re.IGNORECASE,
@@ -44,7 +58,7 @@ class ConfigError(ValueError):
 
 
 class PeerSpecKind(StrEnum):
-    """Supported input formats for Telegram chats/profiles in `.env`."""
+    """Supported input formats for Telegram chats/profiles."""
 
     ME = "me"
     PEER_ID = "peer_id"
@@ -98,10 +112,11 @@ class TelethonSessionConfig:
     """Telethon MTProto session, device identity, and connection parameters."""
 
     session_path: Path = Path("sessions/share4all")
+    bot_session_path: Path = Path("sessions/share4all_bot")
     session_string: str | None = None
     device_model: str = "Share4All"
     system_version: str = "MTProto"
-    app_version: str = "0.1.0"
+    app_version: str = "0.2.0"
     lang_code: str = "pt"
     system_lang_code: str = "pt-BR"
     timeout: int = 10
@@ -119,6 +134,7 @@ class TelethonSessionConfig:
         string_state = "<set>" if self.session_string else "<unset>"
         return (
             f"TelethonSessionConfig(session_path={self.session_path!r}, "
+            f"bot_session_path={self.bot_session_path!r}, "
             f"session_string={string_state}, device_model={self.device_model!r}, "
             f"system_version={self.system_version!r}, app_version={self.app_version!r}, "
             f"lang_code={self.lang_code!r}, system_lang_code={self.system_lang_code!r}, "
@@ -135,11 +151,16 @@ class TelethonSessionConfig:
 
     @property
     def session_file(self) -> Path:
-        """Return the concrete `.session` SQLite file path managed by Telethon."""
+        """Return the concrete `.session` SQLite file path for the user account."""
         return Path(f"{self.session_path}.session")
 
+    @property
+    def bot_session_file(self) -> Path:
+        """Return the concrete `.session` SQLite file path for the control bot."""
+        return Path(f"{self.bot_session_path}.session")
+
     def describe_storage(self) -> str:
-        """Return a safe human-readable description of the active session storage."""
+        """Return a safe human-readable description of the active user session storage."""
         if self.uses_string_session:
             return "StringSession (.env)"
         return str(self.session_file)
@@ -147,20 +168,23 @@ class TelethonSessionConfig:
 
 @dataclass(frozen=True, slots=True)
 class TelegramCredentials:
-    """Credentials and Telethon session configuration for a personal account."""
+    """Bootstrap credentials, Telethon session config, and database location."""
 
     api_id: int
     api_hash: str
     session: TelethonSessionConfig = TelethonSessionConfig()
+    bot_token: str | None = None
     phone: str | None = None
+    database_path: Path = Path("data/share4all.db")
     log_level: str = "INFO"
 
     def __repr__(self) -> str:
         phone_state = "<set>" if self.phone else "<unset>"
+        bot_state = "<set>" if self.bot_token else "<unset>"
         return (
             f"TelegramCredentials(api_id={self.api_id}, api_hash='<redacted>', "
-            f"session={self.session!r}, phone={phone_state}, "
-            f"log_level={self.log_level!r})"
+            f"bot_token={bot_state}, session={self.session!r}, phone={phone_state}, "
+            f"database_path={self.database_path!r}, log_level={self.log_level!r})"
         )
 
     @property
@@ -171,19 +195,14 @@ class TelegramCredentials:
     def session_file(self) -> Path:
         return self.session.session_file
 
-
-@dataclass(frozen=True, slots=True)
-class AppConfig:
-    """Full validated runtime configuration for the forwarding worker."""
-
-    credentials: TelegramCredentials
-    source_chat: PeerSpec
-    target_chats: tuple[PeerSpec, ...]
-    only_links: bool = True
-    drop_author: bool = True
-    only_own_messages: bool = False
-    forward_delay_seconds: float = 0.5
-    max_flood_wait_seconds: int = 60
+    def require_bot_token(self) -> str:
+        """Return the validated bot token or raise `ConfigError` when missing."""
+        if not self.bot_token:
+            raise ConfigError(
+                "TELEGRAM_BOT_TOKEN é obrigatório para iniciar o painel de controle no grupo. "
+                "Crie um bot no @BotFather e informe TELEGRAM_BOT_TOKEN no .env."
+            )
+        return self.bot_token
 
 
 def parse_peer_spec(raw: str) -> PeerSpec:
@@ -204,8 +223,8 @@ def parse_peer_spec(raw: str) -> PeerSpec:
         channel_id = int(private_ch_match.group("channel_id"))
         if channel_id <= 0:
             raise ConfigError(f"Link privado inválido: {cleaned!r}")
-        # Matches Telethon's `utils.get_peer_id(types.PeerChannel(channel_id))`
-        # exact marked-ID encoding: `-(10**12 + channel_id)`.
+        # Matches Telethon's `utils.get_peer_id(types.PeerChannel(channel_id))`:
+        # `-(10**12 + channel_id)`.
         marked_id = -(1_000_000_000_000 + channel_id)
         return PeerSpec(kind=PeerSpecKind.PEER_ID, raw=cleaned, peer_id=marked_id)
 
@@ -238,8 +257,8 @@ def parse_peer_spec(raw: str) -> PeerSpec:
     )
 
 
-def parse_peer_list(raw: str, var_name: str) -> tuple[PeerSpec, ...]:
-    """Parse a comma/newline/semicolon-separated list of peer specs, preserving order."""
+def parse_peer_list(raw: str, var_name: str = "destinos") -> tuple[PeerSpec, ...]:
+    """Parse a comma/semicolon/newline/space-separated list of peer specs."""
     tokens = [part.strip() for part in re.split(r"[,;\n]+", raw) if part.strip()]
     if not tokens:
         raise ConfigError(f"{var_name} deve conter ao menos um chat/perfil.")
@@ -255,17 +274,16 @@ def parse_peer_list(raw: str, var_name: str) -> tuple[PeerSpec, ...]:
     return tuple(parsed)
 
 
-def parse_single_peer(raw: str, var_name: str) -> PeerSpec:
-    """Parse strictly one peer specification (rejects multi-value lists)."""
-    tokens = [part.strip() for part in re.split(r"[,;\n]+", raw) if part.strip()]
-    if not tokens:
-        raise ConfigError(f"{var_name} é obrigatório.")
-    if len(tokens) > 1:
-        raise ConfigError(
-            f"{var_name} deve conter apenas um único grupo/chat remetente "
-            f"(recebido {len(tokens)} valores)."
-        )
-    return parse_peer_spec(tokens[0])
+def parse_bool_text(raw: str, var_name: str) -> bool:
+    """Parse a strict boolean string (supports PT/EN values)."""
+    normalized = raw.strip().lower()
+    if normalized in _TRUE_VALUES:
+        return True
+    if normalized in _FALSE_VALUES:
+        return False
+    raise ConfigError(
+        f"{var_name} inválido: {raw!r}. Use true/false (ou sim/nao, on/off, 1/0)."
+    )
 
 
 def _read_env_mapping(env_file: Path | None, environ: Mapping[str, str] | None) -> dict[str, str]:
@@ -284,14 +302,7 @@ def _read_env_mapping(env_file: Path | None, environ: Mapping[str, str] | None) 
 def _parse_bool(raw: str | None, var_name: str, default: bool) -> bool:
     if raw is None or not raw.strip():
         return default
-    normalized = raw.strip().lower()
-    if normalized in _TRUE_VALUES:
-        return True
-    if normalized in _FALSE_VALUES:
-        return False
-    raise ConfigError(
-        f"{var_name} inválido: {raw!r}. Use true/false (ou sim/nao, 1/0)."
-    )
+    return parse_bool_text(raw, var_name)
 
 
 def _parse_positive_int(raw: str | None, var_name: str) -> int:
@@ -303,26 +314,6 @@ def _parse_positive_int(raw: str | None, var_name: str) -> int:
         raise ConfigError(f"{var_name} deve ser um número inteiro: {raw!r}") from err
     if value <= 0:
         raise ConfigError(f"{var_name} deve ser maior que zero.")
-    return value
-
-
-def _parse_bounded_float(
-    raw: str | None,
-    var_name: str,
-    default: float,
-    min_value: float,
-    max_value: float,
-) -> float:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = float(raw.strip())
-    except ValueError as err:
-        raise ConfigError(f"{var_name} deve ser um número decimal: {raw!r}") from err
-    if not math.isfinite(value) or value < min_value or value > max_value:
-        raise ConfigError(
-            f"{var_name} deve estar entre {min_value} e {max_value}: {raw!r}"
-        )
     return value
 
 
@@ -355,14 +346,21 @@ def _parse_non_empty_text(raw: str | None, default: str, var_name: str) -> str:
     return value
 
 
-def _normalize_session_path(raw: str | None) -> Path:
-    value = (raw or "sessions/share4all").strip()
+def _normalize_session_path(raw: str | None, default: str, var_name: str) -> Path:
+    value = (raw or default).strip()
     if not value or "\x00" in value:
-        raise ConfigError("TELEGRAM_SESSION_PATH inválido.")
+        raise ConfigError(f"{var_name} inválido.")
     if value.endswith(".session"):
         value = value[: -len(".session")]
     if not value:
-        raise ConfigError("TELEGRAM_SESSION_PATH não pode ser vazio.")
+        raise ConfigError(f"{var_name} não pode ser vazio.")
+    return Path(value)
+
+
+def _normalize_database_path(raw: str | None) -> Path:
+    value = (raw or "data/share4all.db").strip()
+    if not value or "\x00" in value:
+        raise ConfigError("DATABASE_PATH inválido.")
     return Path(value)
 
 
@@ -380,6 +378,18 @@ def _parse_optional_session_string(raw: str | None) -> str | None:
     return candidate
 
 
+def _parse_optional_bot_token(raw: str | None) -> str | None:
+    if raw is None or not raw.strip():
+        return None
+    candidate = raw.strip()
+    if not _BOT_TOKEN_RE.match(candidate):
+        raise ConfigError(
+            "TELEGRAM_BOT_TOKEN inválido. Use o token gerado pelo @BotFather "
+            "(formato: 123456789:ABCdef...)."
+        )
+    return candidate
+
+
 def _parse_optional_phone(raw: str | None) -> str | None:
     if raw is None or not raw.strip():
         return None
@@ -392,20 +402,16 @@ def _parse_optional_phone(raw: str | None) -> str | None:
     return spec.phone
 
 
-def _resolve_alias_var(env: Mapping[str, str], primary: str, alias: str) -> str:
-    primary_val = (env.get(primary) or "").strip()
-    alias_val = (env.get(alias) or "").strip()
-    if primary_val and alias_val:
-        raise ConfigError(f"Defina apenas {primary} OU {alias}, não ambos.")
-    resolved = primary_val or alias_val
-    if not resolved:
-        raise ConfigError(f"{primary} é obrigatório.")
-    return resolved
-
-
 def _parse_session_config(env: Mapping[str, str]) -> TelethonSessionConfig:
     return TelethonSessionConfig(
-        session_path=_normalize_session_path(env.get("TELEGRAM_SESSION_PATH")),
+        session_path=_normalize_session_path(
+            env.get("TELEGRAM_SESSION_PATH"), "sessions/share4all", "TELEGRAM_SESSION_PATH"
+        ),
+        bot_session_path=_normalize_session_path(
+            env.get("TELEGRAM_BOT_SESSION_PATH"),
+            "sessions/share4all_bot",
+            "TELEGRAM_BOT_SESSION_PATH",
+        ),
         session_string=_parse_optional_session_string(env.get("TELEGRAM_SESSION_STRING")),
         device_model=_parse_non_empty_text(
             env.get("TELEGRAM_DEVICE_MODEL"), "Share4All", "TELEGRAM_DEVICE_MODEL"
@@ -414,7 +420,7 @@ def _parse_session_config(env: Mapping[str, str]) -> TelethonSessionConfig:
             env.get("TELEGRAM_SYSTEM_VERSION"), "MTProto", "TELEGRAM_SYSTEM_VERSION"
         ),
         app_version=_parse_non_empty_text(
-            env.get("TELEGRAM_APP_VERSION"), "0.1.0", "TELEGRAM_APP_VERSION"
+            env.get("TELEGRAM_APP_VERSION"), "0.2.0", "TELEGRAM_APP_VERSION"
         ),
         lang_code=_parse_non_empty_text(
             env.get("TELEGRAM_LANG_CODE"), "pt", "TELEGRAM_LANG_CODE"
@@ -457,12 +463,29 @@ def _parse_session_config(env: Mapping[str, str]) -> TelethonSessionConfig:
     )
 
 
+def load_database_path(
+    env_file: Path | None = Path(".env"),
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    """Resolve only the SQLite database path (for offline local profile commands)."""
+    env = _read_env_mapping(env_file, environ)
+    return _normalize_database_path(env.get("DATABASE_PATH"))
+
+
 def load_credentials(
     env_file: Path | None = Path(".env"),
     environ: Mapping[str, str] | None = None,
 ) -> TelegramCredentials:
-    """Load only MTProto authentication and Telethon session settings."""
+    """Load MTProto/bot credentials, Telethon session config, and database path."""
     env = _read_env_mapping(env_file, environ)
+
+    present_legacy = [name for name in _LEGACY_ROUTING_VARS if (env.get(name) or "").strip()]
+    if present_legacy:
+        logger.warning(
+            "Variáveis legadas ignoradas no .env (%s): grupos, perfis e opções agora são "
+            "gerenciados no banco SQLite via painel do bot (/menu) ou CLI.",
+            ", ".join(present_legacy),
+        )
 
     api_id = _parse_positive_int(env.get("TELEGRAM_API_ID"), "TELEGRAM_API_ID")
     api_hash = (env.get("TELEGRAM_API_HASH") or "").strip()
@@ -470,7 +493,9 @@ def load_credentials(
         raise ConfigError("TELEGRAM_API_HASH é obrigatório e não pode conter espaços.")
 
     session = _parse_session_config(env)
+    bot_token = _parse_optional_bot_token(env.get("TELEGRAM_BOT_TOKEN"))
     phone = _parse_optional_phone(env.get("TELEGRAM_PHONE"))
+    database_path = _normalize_database_path(env.get("DATABASE_PATH"))
 
     log_level = (env.get("LOG_LEVEL") or "INFO").strip().upper()
     if log_level not in _VALID_LOG_LEVELS:
@@ -481,52 +506,8 @@ def load_credentials(
         api_id=api_id,
         api_hash=api_hash,
         session=session,
+        bot_token=bot_token,
         phone=phone,
+        database_path=database_path,
         log_level=log_level,
-    )
-
-
-def load_config(
-    env_file: Path | None = Path(".env"),
-    environ: Mapping[str, str] | None = None,
-) -> AppConfig:
-    """Load and validate full application configuration from `.env` and environment."""
-    env = _read_env_mapping(env_file, environ)
-    credentials = load_credentials(env_file=None, environ=env)
-
-    raw_source = _resolve_alias_var(env, "SOURCE_CHAT", "SOURCE_CHATS")
-    raw_targets = _resolve_alias_var(env, "TARGET_CHATS", "TARGET_CHAT")
-
-    source_chat = parse_single_peer(raw_source, "SOURCE_CHAT")
-    target_chats = parse_peer_list(raw_targets, "TARGET_CHATS")
-
-    only_links = _parse_bool(env.get("ONLY_LINKS"), "ONLY_LINKS", default=True)
-    drop_author = _parse_bool(env.get("DROP_AUTHOR"), "DROP_AUTHOR", default=True)
-    only_own_messages = _parse_bool(
-        env.get("ONLY_OWN_MESSAGES"), "ONLY_OWN_MESSAGES", default=False
-    )
-    forward_delay_seconds = _parse_bounded_float(
-        env.get("FORWARD_DELAY_SECONDS"),
-        "FORWARD_DELAY_SECONDS",
-        default=0.5,
-        min_value=0.0,
-        max_value=300.0,
-    )
-    max_flood_wait_seconds = _parse_bounded_int(
-        env.get("MAX_FLOOD_WAIT_SECONDS"),
-        "MAX_FLOOD_WAIT_SECONDS",
-        default=60,
-        min_value=0,
-        max_value=3600,
-    )
-
-    return AppConfig(
-        credentials=credentials,
-        source_chat=source_chat,
-        target_chats=target_chats,
-        only_links=only_links,
-        drop_author=drop_author,
-        only_own_messages=only_own_messages,
-        forward_delay_seconds=forward_delay_seconds,
-        max_flood_wait_seconds=max_flood_wait_seconds,
     )

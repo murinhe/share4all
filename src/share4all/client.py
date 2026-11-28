@@ -1,4 +1,4 @@
-"""MTProto TelegramClient lifecycle, personal-account auth, and session hardening."""
+"""MTProto TelegramClient lifecycle for both the personal user account and control bot."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 class AuthenticationError(RuntimeError):
-    """Raised when the Telegram session fails user-account authentication."""
+    """Raised when a Telegram session fails authentication or account-type validation."""
 
 
 def _harden_permissions(path: Path, mode: int) -> None:
@@ -53,8 +53,29 @@ def _prompt_password() -> str:
     return getpass.getpass("Informe sua senha de verificação em duas etapas (2FA): ")
 
 
+def _common_client_kwargs(credentials: TelegramCredentials) -> dict[str, Any]:
+    session_cfg = credentials.session
+    return {
+        "device_model": session_cfg.device_model,
+        "system_version": session_cfg.system_version,
+        "app_version": session_cfg.app_version,
+        "lang_code": session_cfg.lang_code,
+        "system_lang_code": session_cfg.system_lang_code,
+        "timeout": session_cfg.timeout,
+        "request_retries": session_cfg.request_retries,
+        "connection_retries": session_cfg.connection_retries,
+        "retry_delay": session_cfg.retry_delay,
+        "auto_reconnect": session_cfg.auto_reconnect,
+        "sequential_updates": session_cfg.sequential_updates,
+        "flood_sleep_threshold": session_cfg.flood_sleep_threshold,
+        "use_ipv6": session_cfg.use_ipv6,
+        "catch_up": session_cfg.catch_up,
+        "entity_cache_limit": session_cfg.entity_cache_limit,
+    }
+
+
 def build_telegram_client(credentials: TelegramCredentials) -> TelegramClient:
-    """Instantiate a Telethon MTProto client from `.env` session settings."""
+    """Instantiate the personal-account Telethon MTProto client."""
     session_cfg = credentials.session
     session: str | StringSession
     if session_cfg.session_string is not None:
@@ -67,21 +88,20 @@ def build_telegram_client(credentials: TelegramCredentials) -> TelegramClient:
         session,
         credentials.api_id,
         credentials.api_hash,
-        device_model=session_cfg.device_model,
-        system_version=session_cfg.system_version,
-        app_version=session_cfg.app_version,
-        lang_code=session_cfg.lang_code,
-        system_lang_code=session_cfg.system_lang_code,
-        timeout=session_cfg.timeout,
-        request_retries=session_cfg.request_retries,
-        connection_retries=session_cfg.connection_retries,
-        retry_delay=session_cfg.retry_delay,
-        auto_reconnect=session_cfg.auto_reconnect,
-        sequential_updates=session_cfg.sequential_updates,
-        flood_sleep_threshold=session_cfg.flood_sleep_threshold,
-        use_ipv6=session_cfg.use_ipv6,
-        catch_up=session_cfg.catch_up,
-        entity_cache_limit=session_cfg.entity_cache_limit,
+        **_common_client_kwargs(credentials),
+    )
+
+
+def build_bot_client(credentials: TelegramCredentials) -> TelegramClient:
+    """Instantiate the Telethon client for the in-group control bot."""
+    credentials.require_bot_token()
+    session_cfg = credentials.session
+    _prepare_session_directory(session_cfg.bot_session_path)
+    return TelegramClient(
+        str(session_cfg.bot_session_path),
+        credentials.api_id,
+        credentials.api_hash,
+        **_common_client_kwargs(credentials),
     )
 
 
@@ -98,7 +118,7 @@ def export_session_string(client: Any) -> str:
 async def ensure_user_authorized(
     client: TelegramClient,
     credentials: TelegramCredentials,
-) -> None:
+) -> Any:
     """Connect and ensure the MTProto session is authenticated as a personal user account."""
     await client.connect()
 
@@ -115,7 +135,7 @@ async def ensure_user_authorized(
         raise AuthenticationError("Falha ao obter dados da conta autenticada no Telegram.")
     if getattr(me, "bot", False):
         raise AuthenticationError(
-            "A sessão autenticada pertence a um bot. O Share4All requer uma conta pessoal "
+            "A sessão autenticada pertence a um bot. A sessão principal requer sua conta pessoal "
             "do Telegram via MTProto (remova a sessão atual e faça login com seu telefone)."
         )
 
@@ -128,19 +148,41 @@ async def ensure_user_authorized(
     username = getattr(me, "username", None)
     handle = f" (@{username})" if username else ""
     logger.info(
-        "Conectado via MTProto como: %s%s [id=%s | sessão=%s]",
+        "Conta pessoal MTProto conectada: %s%s [id=%s | sessão=%s]",
         full_name or "Conta Pessoal",
         handle,
         me.id,
         credentials.session.describe_storage(),
     )
+    return me
+
+
+async def ensure_bot_authorized(
+    bot_client: TelegramClient,
+    credentials: TelegramCredentials,
+) -> Any:
+    """Connect and authenticate the control bot via `TELEGRAM_BOT_TOKEN`."""
+    bot_token = credentials.require_bot_token()
+    await bot_client.start(bot_token=bot_token)
+
+    bot_me = await bot_client.get_me()
+    if bot_me is None or not getattr(bot_me, "bot", False):
+        raise AuthenticationError(
+            "Falha ao autenticar o bot de controle com TELEGRAM_BOT_TOKEN."
+        )
+
+    _harden_permissions(credentials.session.bot_session_file, 0o600)
+    username = getattr(bot_me, "username", None)
+    handle = f"@{username}" if username else f"id={bot_me.id}"
+    logger.info("Bot de controle conectado: %s [id=%s]", handle, bot_me.id)
+    return bot_me
 
 
 @asynccontextmanager
 async def open_telegram_client(
     credentials: TelegramCredentials,
 ) -> AsyncIterator[TelegramClient]:
-    """Open, authenticate, and deterministically disconnect an MTProto client."""
+    """Open, authenticate, and deterministically disconnect the personal MTProto client."""
     client = build_telegram_client(credentials)
     try:
         await ensure_user_authorized(client, credentials)
@@ -150,3 +192,18 @@ async def open_telegram_client(
             await client.disconnect()
         if not credentials.session.uses_string_session:
             _harden_permissions(credentials.session_file, 0o600)
+
+
+@asynccontextmanager
+async def open_bot_client(
+    credentials: TelegramCredentials,
+) -> AsyncIterator[TelegramClient]:
+    """Open, authenticate, and deterministically disconnect the control bot client."""
+    bot_client = build_bot_client(credentials)
+    try:
+        await ensure_bot_authorized(bot_client, credentials)
+        yield bot_client
+    finally:
+        if bot_client.is_connected():
+            await bot_client.disconnect()
+        _harden_permissions(credentials.session.bot_session_file, 0o600)
