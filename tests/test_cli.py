@@ -1,19 +1,20 @@
-"""Unit tests for CLI formatting, argument parsing, and error exit codes."""
+"""Unit tests for CLI formatting, subcommands, offline profile commands, and exit codes."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from telethon.tl import types
 
 from share4all.cli import (
     build_parser,
     format_dialogs_table,
-    format_routing_summary,
+    format_profiles_overview,
     main,
 )
-from share4all.config import load_config
-from share4all.peers import PeerKind, ResolvedPeer, ResolvedRouting
+from share4all.peers import PeerKind, ResolvedPeer
+from share4all.storage import ShareStore
 
 
 def test_format_dialogs_table_includes_types_privacy_and_ids() -> None:
@@ -41,45 +42,27 @@ def test_format_dialogs_table_includes_types_privacy_and_ids() -> None:
     assert "12345" in table
     assert "Supergrupo" in table
     assert "@comunidade" in table
-
     assert format_dialogs_table([]) == "Nenhum chat encontrado."
 
 
-def test_format_routing_summary_displays_options_and_peers() -> None:
-    config = load_config(
-        env_file=None,
-        environ={
-            "TELEGRAM_API_ID": "123",
-            "TELEGRAM_API_HASH": "0123456789abcdef0123456789abcdef",
-            "SOURCE_CHAT": "-1001111111111",
-            "TARGET_CHATS": "222",
-        },
-    )
-    routing = ResolvedRouting(
-        source=ResolvedPeer(
-            peer_id=-1001111111111,
-            input_peer=types.InputPeerChannel(1111111111, 1),
-            kind=PeerKind.SUPERGROUP,
-            title="Origem",
+def test_format_profiles_overview_displays_source_active_and_options() -> None:
+    with ShareStore(":memory:") as store:
+        store.set_source_chat(-5000000001, "-5000000001", "Grupo Controle")
+        p = store.create_profile("Tech")
+        store.add_target(
+            p.id,
+            peer_id=222,
+            raw_spec="222",
+            title="Destino",
+            kind="Perfil",
             is_public=False,
-        ),
-        targets=(
-            ResolvedPeer(
-                peer_id=222,
-                input_peer=types.InputPeerUser(222, 2),
-                kind=PeerKind.USER,
-                title="Destino",
-                is_public=False,
-            ),
-        ),
-    )
-    summary = format_routing_summary(config, routing)
-    assert "Sessão Telethon:" in summary
-    assert "Origem" in summary
-    assert "-1001111111111" in summary
-    assert "Destino" in summary
-    assert "ONLY_LINKS=True" in summary
-    assert "DROP_AUTHOR=True" in summary
+        )
+        overview = format_profiles_overview(store.snapshot())
+    assert "Grupo Controle" in overview
+    assert "[*] Tech" in overview
+    assert "Destino" in overview
+    assert "only_links=True" in overview
+    assert "drop_author=True" in overview
 
 
 def test_cli_parser_supports_all_subcommands() -> None:
@@ -101,17 +84,66 @@ def test_cli_parser_supports_all_subcommands() -> None:
     assert args_login.command == "login"
     assert args_login.export_string is True
 
+    args_cfg = parser.parse_args(
+        ["profile", "config", "Tech", "--only-links", "false", "--delay", "1.5"]
+    )
+    assert args_cfg.command == "profile"
+    assert args_cfg.profile_command == "config"
+    assert args_cfg.name == "Tech"
+    assert args_cfg.only_links == "false"
+    assert args_cfg.delay == 1.5
 
-def test_cli_returns_exit_code_2_on_missing_config(tmp_path: Path, monkeypatch: object) -> None:
+
+def test_offline_profile_cli_commands_persist_in_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "share4all.db"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"DATABASE_PATH={db_file}\n", encoding="utf-8")
+    monkeypatch.delenv("DATABASE_PATH", raising=False)
+
+    assert main(["profile", "create", "Amigos", "--env", str(env_file)]) == 0
+    assert main(["profile", "create", "Tech", "--env", str(env_file)]) == 0
+    assert main(["profile", "use", "Tech", "--env", str(env_file)]) == 0
+    assert (
+        main(
+            [
+                "profile",
+                "config",
+                "Tech",
+                "--only-links",
+                "false",
+                "--drop-author",
+                "false",
+                "--delay",
+                "2.0",
+                "--env",
+                str(env_file),
+            ]
+        )
+        == 0
+    )
+    assert main(["profile", "list", "--env", str(env_file)]) == 0
+    assert main(["profile", "delete", "Amigos", "--env", str(env_file)]) == 0
+
+    with ShareStore(db_file) as store:
+        snap = store.snapshot()
+        assert [p.name for p in snap.profiles] == ["Tech"]
+        assert snap.active_profile is not None
+        assert snap.active_profile.options.only_links is False
+        assert snap.active_profile.options.drop_author is False
+        assert snap.active_profile.options.forward_delay_seconds == 2.0
+
+
+def test_cli_returns_exit_code_2_on_missing_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     empty_env = tmp_path / ".env"
     empty_env.write_text("", encoding="utf-8")
-    # Ensure host environment variables cannot leak into test.
-    import pytest
-
-    mp = monkeypatch
-    assert isinstance(mp, pytest.MonkeyPatch)
-    for key in ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "SOURCE_CHATS", "TARGET_CHATS"):
-        mp.delenv(key, raising=False)
+    for key in ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_BOT_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
 
     assert main(["check", "--env", str(empty_env)]) == 2
     assert main(["list-chats", "--env", str(empty_env), "--limit", "0"]) == 2

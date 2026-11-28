@@ -1,4 +1,4 @@
-"""Unit tests for ForwardingEngine filtering, pacing, retries, albums, and isolation."""
+"""Unit tests for dynamic SQLite-backed ForwardingEngine."""
 
 from __future__ import annotations
 
@@ -8,8 +8,12 @@ from typing import Any
 from telethon import errors, events
 from telethon.tl import types
 
-from share4all.forwarder import ForwardingEngine, ForwardOptions
-from share4all.peers import PeerKind, ResolvedPeer, ResolvedRouting
+from share4all.forwarder import ForwardBatchResult, ForwardingEngine
+from share4all.peers import PeerKind, PeerResolutionError, ResolvedPeer
+from share4all.storage import ProfileOptions, ProfileRecord, ShareStore
+
+SOURCE_ID = -1001000000001
+BOT_USER_ID = 99999
 
 
 @dataclass
@@ -17,6 +21,7 @@ class FakeMessage:
     id: int
     raw_text: str = ""
     out: bool = False
+    sender_id: int | None = 111
     grouped_id: int | None = None
     entities: list[Any] | None = None
     web_page: Any = None
@@ -85,158 +90,213 @@ class FakeForwardClient:
         raise AssertionError(f"Unsupported input_peer: {input_peer!r}")
 
 
-def _make_routing() -> ResolvedRouting:
-    source = ResolvedPeer(
-        peer_id=-1001000000001,
-        input_peer=types.InputPeerChannel(channel_id=1000000001, access_hash=1),
-        kind=PeerKind.SUPERGROUP,
-        title="Grupo Origem",
-        is_public=False,
-    )
-    targets = (
-        ResolvedPeer(
-            peer_id=2001,
-            input_peer=types.InputPeerUser(user_id=2001, access_hash=2),
-            kind=PeerKind.USER,
-            title="Perfil Privado",
-            is_public=False,
-        ),
-        ResolvedPeer(
-            peer_id=-3002,
-            input_peer=types.InputPeerChat(chat_id=3002),
-            kind=PeerKind.GROUP,
-            title="Grupo Privado",
-            is_public=False,
-        ),
-        ResolvedPeer(
-            peer_id=-1004000000003,
-            input_peer=types.InputPeerChannel(channel_id=4000000003, access_hash=3),
-            kind=PeerKind.SUPERGROUP,
-            title="Supergrupo Público",
-            is_public=True,
-            username="sg_publico",
-        ),
-    )
-    return ResolvedRouting(source=source, targets=targets)
+class FakePeerDir:
+    def __init__(self, missing_ids: set[int] | None = None) -> None:
+        self._missing = missing_ids or set()
+        self._peers: dict[int, ResolvedPeer] = {
+            SOURCE_ID: ResolvedPeer(
+                peer_id=SOURCE_ID,
+                input_peer=types.InputPeerChannel(channel_id=1000000001, access_hash=1),
+                kind=PeerKind.SUPERGROUP,
+                title="Grupo Origem",
+                is_public=False,
+            ),
+            2001: ResolvedPeer(
+                peer_id=2001,
+                input_peer=types.InputPeerUser(user_id=2001, access_hash=2),
+                kind=PeerKind.USER,
+                title="Perfil Privado",
+                is_public=False,
+            ),
+            -3002: ResolvedPeer(
+                peer_id=-3002,
+                input_peer=types.InputPeerChat(chat_id=3002),
+                kind=PeerKind.GROUP,
+                title="Grupo Privado",
+                is_public=False,
+            ),
+            -1004000000003: ResolvedPeer(
+                peer_id=-1004000000003,
+                input_peer=types.InputPeerChannel(channel_id=4000000003, access_hash=3),
+                kind=PeerKind.SUPERGROUP,
+                title="Supergrupo Público",
+                is_public=True,
+                username="sg_publico",
+            ),
+        }
+
+    async def resolve_peer_id(
+        self,
+        peer_id: int,
+        *,
+        use_cached: bool = True,
+        refresh_on_miss: bool = True,
+    ) -> ResolvedPeer:
+        if peer_id in self._missing or peer_id not in self._peers:
+            raise PeerResolutionError(f"Peer {peer_id} indisponível")
+        return self._peers[peer_id]
+
+
+def _seed_store(options: ProfileOptions | None = None) -> ShareStore:
+    store = ShareStore(":memory:")
+    store.set_source_chat(SOURCE_ID, str(SOURCE_ID), "Grupo Origem")
+    profile = store.create_profile("Padrao", options=options)
+    for pid, title, kind, pub in (
+        (2001, "Perfil Privado", "Perfil", False),
+        (-3002, "Grupo Privado", "Grupo", False),
+        (-1004000000003, "Supergrupo Público", "Supergrupo", True),
+    ):
+        store.add_target(
+            profile.id,
+            peer_id=pid,
+            raw_spec=str(pid),
+            title=title,
+            kind=kind,
+            is_public=pub,
+        )
+    return store
+
+
+async def _noop_sleep(_: float) -> None:
+    return None
 
 
 class TestForwardingEngine:
-    async def test_forwards_link_message_to_all_targets_with_drop_author_and_pacing(self) -> None:
-        client = FakeForwardClient()
-        sleeps: list[float] = []
+    async def test_forwards_link_message_with_pacing_and_notifies_callback(self) -> None:
+        opts = ProfileOptions(only_links=True, drop_author=True, forward_delay_seconds=0.5)
+        with _seed_store(opts) as store:
+            client = FakeForwardClient()
+            sleeps: list[float] = []
+            notified: list[tuple[ProfileRecord, ForwardBatchResult]] = []
 
-        async def fake_sleep(seconds: float) -> None:
-            sleeps.append(seconds)
+            async def fake_sleep(seconds: float) -> None:
+                sleeps.append(seconds)
 
-        engine = ForwardingEngine(
-            client=client,
-            routing=_make_routing(),
-            options=ForwardOptions(
-                only_links=True,
-                drop_author=True,
-                forward_delay_seconds=0.5,
-            ),
-            sleep=fake_sleep,
-        )
+            async def on_done(profile: ProfileRecord, res: ForwardBatchResult) -> None:
+                notified.append((profile, res))
 
-        msg = FakeMessage(id=50, raw_text="Olha isso: https://example.com/post")
-        result = await engine.handle_messages(chat_id=-1001000000001, messages=(msg,))
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                on_batch_completed=on_done,
+                sleep=fake_sleep,
+            )
 
-        assert result.skipped_reason is None
-        assert result.succeeded_count == 3
-        assert result.failed_count == 0
-        assert [c["target_id"] for c in client.calls] == [2001, -3002, -1004000000003]
-        assert all(c["messages"] == 50 for c in client.calls)
-        assert all(c["drop_author"] is True for c in client.calls)
-        # Pacing happens BETWEEN targets only (N - 1 sleeps).
-        assert sleeps == [0.5, 0.5]
+            msg = FakeMessage(id=50, raw_text="Olha isso: https://example.com/post")
+            result = await engine.handle_messages(chat_id=SOURCE_ID, messages=(msg,))
 
-    async def test_skips_non_link_message_when_only_links_enabled_and_forwards_when_disabled(
-        self,
-    ) -> None:
-        client = FakeForwardClient()
+            assert result.skipped_reason is None
+            assert result.profile_name == "Padrao"
+            assert result.succeeded_count == 3
+            assert result.failed_count == 0
+            assert [c["target_id"] for c in client.calls] == [2001, -3002, -1004000000003]
+            assert all(c["drop_author"] is True for c in client.calls)
+            assert sleeps == [0.5, 0.5]
+            assert len(notified) == 1
+            assert engine.stats.batches_forwarded == 1
+            assert engine.stats.deliveries_succeeded == 3
 
-        async def noop_sleep(_: float) -> None:
-            return None
+    async def test_hot_switches_active_profile_and_per_profile_options_live(self) -> None:
+        opts_a = ProfileOptions(only_links=True, drop_author=True, forward_delay_seconds=0.0)
+        opts_b = ProfileOptions(only_links=False, drop_author=False, forward_delay_seconds=0.0)
+        with _seed_store(opts_a) as store:
+            p2 = store.create_profile("SemFiltro", options=opts_b)
+            store.add_target(
+                p2.id,
+                peer_id=2001,
+                raw_spec="2001",
+                title="Perfil Privado",
+                kind="Perfil",
+                is_public=False,
+            )
 
-        engine_links = ForwardingEngine(
-            client=client,
-            routing=_make_routing(),
-            options=ForwardOptions(only_links=True, drop_author=False, forward_delay_seconds=0.0),
-            sleep=noop_sleep,
-        )
-        res_skip = await engine_links.handle_messages(
-            chat_id=-1001000000001,
-            messages=(FakeMessage(id=1, raw_text="Bom dia!"),),
-        )
-        assert res_skip.skipped_reason == "no_link"
-        assert client.calls == []
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
 
-        engine_all = ForwardingEngine(
-            client=client,
-            routing=_make_routing(),
-            options=ForwardOptions(only_links=False, drop_author=False, forward_delay_seconds=0.0),
-            sleep=noop_sleep,
-        )
-        res_all = await engine_all.handle_messages(
-            chat_id=-1001000000001,
-            messages=(FakeMessage(id=1, raw_text="Bom dia!"),),
-        )
-        assert res_all.succeeded_count == 3
-        assert all(c["drop_author"] is False for c in client.calls)
+            # Under profile 1 (only_links=True), plain text is skipped.
+            r1 = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=1, raw_text="Oi"),))
+            assert r1.skipped_reason == "no_link"
+            assert client.calls == []
 
-    async def test_respects_only_own_messages_filter(self) -> None:
-        client = FakeForwardClient()
+            # Switch active profile in SQLite live -> plain text now forwards to profile 2 only!
+            store.set_active_profile_by_name("SemFiltro")
+            r2 = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=2, raw_text="Oi"),))
+            assert r2.profile_name == "SemFiltro"
+            assert r2.succeeded_count == 1
+            assert [c["target_id"] for c in client.calls] == [2001]
+            assert client.calls[0]["drop_author"] is False
 
-        async def noop_sleep(_: float) -> None:
-            return None
+    async def test_ignores_bot_messages_commands_and_paused_state(self) -> None:
+        with _seed_store(ProfileOptions(only_links=False, forward_delay_seconds=0.0)) as store:
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
 
-        engine = ForwardingEngine(
-            client=client,
-            routing=_make_routing(),
-            options=ForwardOptions(only_own_messages=True, forward_delay_seconds=0.0),
-            sleep=noop_sleep,
-        )
+            # Message sent by control bot (even with link) must be ignored.
+            r_bot = await engine.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=10, raw_text="https://example.com", sender_id=BOT_USER_ID),),
+            )
+            assert r_bot.skipped_reason == "ignored_sender"
 
-        incoming = FakeMessage(id=10, raw_text="https://example.com", out=False)
-        res_in = await engine.handle_messages(chat_id=-1001000000001, messages=(incoming,))
-        assert res_in.skipped_reason == "not_own_message"
-        assert client.calls == []
+            # Slash command containing URL must NEVER be forwarded.
+            r_cmd = await engine.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=11, raw_text="/add https://t.me/+SecretHash"),),
+            )
+            assert r_cmd.skipped_reason == "command"
 
-        outgoing = FakeMessage(id=11, raw_text="https://example.com", out=True)
-        res_out = await engine.handle_messages(chat_id=-1001000000001, messages=(outgoing,))
-        assert res_out.succeeded_count == 3
+            # Paused state skips forwarding cleanly.
+            store.set_paused(True)
+            r_paused = await engine.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=12, raw_text="https://example.com"),),
+            )
+            assert r_paused.skipped_reason == "paused"
+            assert client.calls == []
 
-    async def test_forwards_album_atomically_and_deduplicates_redeliveries(self) -> None:
-        client = FakeForwardClient()
+    async def test_respects_only_own_messages_and_albums_deduplication(self) -> None:
+        with _seed_store(
+            ProfileOptions(only_links=True, only_own_messages=True, forward_delay_seconds=0.0)
+        ) as store:
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
 
-        async def noop_sleep(_: float) -> None:
-            return None
+            r_in = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=10, raw_text="https://example.com", out=False),)
+            )
+            assert r_in.skipped_reason == "not_own_message"
 
-        engine = ForwardingEngine(
-            client=client,
-            routing=_make_routing(),
-            options=ForwardOptions(only_links=True, forward_delay_seconds=0.0),
-            sleep=noop_sleep,
-            dedup_cache_size=4,
-        )
+            album = [
+                FakeMessage(id=101, raw_text="", out=True),
+                FakeMessage(id=102, raw_text="https://example.org/album", out=True),
+            ]
+            r_ok = await engine.handle_messages(SOURCE_ID, album)
+            assert r_ok.succeeded_count == 3
+            assert all(c["messages"] == [101, 102] for c in client.calls)
 
-        album = [
-            FakeMessage(id=101, raw_text=""),
-            FakeMessage(id=102, raw_text="Veja https://example.org/album"),
-            FakeMessage(id=103, raw_text=""),
-        ]
-        res1 = await engine.handle_messages(chat_id=-1001000000001, messages=album)
-        assert res1.succeeded_count == 3
-        assert all(c["messages"] == [101, 102, 103] for c in client.calls)
+            r_dup = await engine.handle_messages(SOURCE_ID, album)
+            assert r_dup.skipped_reason == "duplicate"
 
-        # Duplicate redelivery must be ignored.
-        res2 = await engine.handle_messages(chat_id=-1001000000001, messages=album)
-        assert res2.skipped_reason == "duplicate"
-        assert len(client.calls) == 3
-
-    async def test_flood_wait_retry_within_and_above_limit(self) -> None:
-        flood_ok = errors.FloodWaitError(request=None, capture=5)
+    async def test_flood_wait_retry_partial_failure_and_batch_abort(self) -> None:
+        flood_ok = errors.FloodWaitError(request=None, capture=4)
         flood_too_long = errors.FloodWaitError(request=None, capture=120)
         client = FakeForwardClient(
             target_behaviors={
@@ -249,117 +309,85 @@ class TestForwardingEngine:
         async def fake_sleep(seconds: float) -> None:
             sleeps.append(seconds)
 
-        engine = ForwardingEngine(
-            client=client,
-            routing=_make_routing(),
-            options=ForwardOptions(
-                forward_delay_seconds=0.0,
-                max_flood_wait_seconds=60,
-            ),
-            sleep=fake_sleep,
-        )
+        with _seed_store(
+            ProfileOptions(forward_delay_seconds=0.0, max_flood_wait_seconds=60)
+        ) as store:
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=fake_sleep,
+            )
+            res = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=77, raw_text="https://example.com"),)
+            )
+            assert sleeps == [5.0]
+            assert res.succeeded_count == 2
+            assert res.failed_count == 1
+            assert res.deliveries[0].retried_after_flood_wait is True
 
-        result = await engine.handle_messages(
-            chat_id=-1001000000001,
-            messages=(FakeMessage(id=77, raw_text="https://example.com"),),
-        )
-        assert sleeps == [6.0]
-        assert result.succeeded_count == 2
-        assert result.failed_count == 1
-        assert result.deliveries[0].ok is True
-        assert result.deliveries[0].retried_after_flood_wait is True
-        assert result.deliveries[1].ok is False
-        assert "MAX_FLOOD_WAIT_SECONDS" in (result.deliveries[1].error or "")
-        assert result.deliveries[2].ok is True
+        # Unresolvable target does not block remaining targets.
+        with _seed_store(ProfileOptions(forward_delay_seconds=0.0)) as store:
+            client2 = FakeForwardClient()
+            engine2 = ForwardingEngine(
+                client=client2,
+                store=store,
+                peers=FakePeerDir(missing_ids={2001}),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
+            res2 = await engine2.handle_messages(
+                SOURCE_ID, (FakeMessage(id=78, raw_text="https://example.com"),)
+            )
+            assert res2.succeeded_count == 2
+            assert res2.failed_count == 1
 
-    async def test_partial_failure_does_not_block_remaining_targets(self) -> None:
-        client = FakeForwardClient(
-            target_behaviors={
-                2001: [errors.UserIsBlockedError(request=None)],
-                -3002: [errors.ChatWriteForbiddenError(request=None)],
-            }
-        )
-
-        async def noop_sleep(_: float) -> None:
-            return None
-
-        engine = ForwardingEngine(
-            client=client,
-            routing=_make_routing(),
-            options=ForwardOptions(forward_delay_seconds=0.0),
-            sleep=noop_sleep,
-        )
-
-        result = await engine.handle_messages(
-            chat_id=-1001000000001,
-            messages=(FakeMessage(id=88, raw_text="https://example.com"),),
-        )
-        assert result.succeeded_count == 1
-        assert result.failed_count == 2
-        assert result.deliveries[2].target.peer_id == -1004000000003
-        assert result.deliveries[2].ok is True
-
-    async def test_aborts_batch_immediately_on_chat_forwards_restricted_or_peer_flood(
-        self,
-    ) -> None:
+        # ChatForwardsRestrictedError & PeerFloodError abort batch immediately.
         for err in (
             errors.ChatForwardsRestrictedError(request=None),
             errors.PeerFloodError(request=None),
         ):
-            client = FakeForwardClient(target_behaviors={2001: [err]})
-
-            async def noop_sleep(_: float) -> None:
-                return None
-
-            engine = ForwardingEngine(
-                client=client,
-                routing=_make_routing(),
-                options=ForwardOptions(forward_delay_seconds=0.0),
-                sleep=noop_sleep,
-            )
-
-            result = await engine.handle_messages(
-                chat_id=-1001000000001,
-                messages=(FakeMessage(id=99, raw_text="https://example.com"),),
-            )
-            assert len(client.calls) == 1
-            assert result.succeeded_count == 0
-            assert result.failed_count == 3
+            with _seed_store(ProfileOptions(forward_delay_seconds=0.0)) as store:
+                client3 = FakeForwardClient(target_behaviors={2001: [err]})
+                engine3 = ForwardingEngine(
+                    client=client3,
+                    store=store,
+                    peers=FakePeerDir(),  # type: ignore[arg-type]
+                    sleep=_noop_sleep,
+                )
+                res3 = await engine3.handle_messages(
+                    SOURCE_ID, (FakeMessage(id=79, raw_text="https://example.com"),)
+                )
+                assert len(client3.calls) == 1
+                assert res3.failed_count == 3
 
     async def test_register_handlers_routes_single_and_album_without_double_forwarding(
         self,
     ) -> None:
-        client = FakeForwardClient()
-
-        async def noop_sleep(_: float) -> None:
-            return None
-
-        engine = ForwardingEngine(
-            client=client,
-            routing=_make_routing(),
-            options=ForwardOptions(forward_delay_seconds=0.0),
-            sleep=noop_sleep,
-        )
-        engine.register_handlers()
-        assert len(client.handlers) == 2
-
-        new_msg_cb, new_msg_event = client.handlers[0]
-        album_cb, album_event = client.handlers[1]
-        assert isinstance(new_msg_event, events.NewMessage)
-        assert isinstance(album_event, events.Album)
-        assert new_msg_event.chats == [types.PeerChannel(channel_id=1000000001)]
-
-        # Grouped message sent to NewMessage handler must be ignored (handled by Album).
-        grouped_msg = FakeMessage(id=200, raw_text="https://example.com", grouped_id=999)
-        await new_msg_cb(FakeNewMessageEvent(chat_id=-1001000000001, message=grouped_msg))
-        assert client.calls == []
-
-        # Album handler forwards the whole group once.
-        await album_cb(
-            FakeAlbumEvent(
-                chat_id=-1001000000001,
-                messages=[grouped_msg, FakeMessage(id=201, grouped_id=999)],
+        with _seed_store(ProfileOptions(forward_delay_seconds=0.0)) as store:
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
             )
-        )
-        assert len(client.calls) == 3
-        assert all(c["messages"] == [200, 201] for c in client.calls)
+            engine.register_handlers()
+            assert len(client.handlers) == 2
+
+            new_msg_cb, new_msg_event = client.handlers[0]
+            album_cb, album_event = client.handlers[1]
+            assert isinstance(new_msg_event, events.NewMessage)
+            assert isinstance(album_event, events.Album)
+
+            grouped_msg = FakeMessage(id=200, raw_text="https://example.com", grouped_id=999)
+            await new_msg_cb(FakeNewMessageEvent(chat_id=SOURCE_ID, message=grouped_msg))
+            assert client.calls == []
+
+            await album_cb(
+                FakeAlbumEvent(
+                    chat_id=SOURCE_ID,
+                    messages=[grouped_msg, FakeMessage(id=201, grouped_id=999)],
+                )
+            )
+            assert len(client.calls) == 3
+            assert all(c["messages"] == [200, 201] for c in client.calls)

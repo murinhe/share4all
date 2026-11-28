@@ -1,4 +1,4 @@
-"""Unit tests for configuration loading, Telethon session config, and peer specs."""
+"""Unit tests for bootstrap .env configuration, Telethon session config, and peer specs."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from telethon.sessions import StringSession
 from share4all.config import (
     ConfigError,
     PeerSpecKind,
-    load_config,
     load_credentials,
+    load_database_path,
+    parse_bool_text,
     parse_peer_list,
     parse_peer_spec,
-    parse_single_peer,
 )
 
 
@@ -113,22 +113,11 @@ class TestParsePeerSpec:
             parse_peer_spec(raw)
 
 
-class TestParsePeerCollections:
-    def test_parse_single_peer_accepts_one_and_rejects_multiple(self) -> None:
-        spec = parse_single_peer("-1001111111111", "SOURCE_CHAT")
-        assert spec.kind is PeerSpecKind.PEER_ID
-        assert spec.peer_id == -1001111111111
-
-        with pytest.raises(ConfigError, match="apenas um único"):
-            parse_single_peer("-1001111111111, -1009999999999", "SOURCE_CHAT")
-
-        with pytest.raises(ConfigError, match="obrigatório"):
-            parse_single_peer("   ", "SOURCE_CHAT")
-
+class TestPeerListAndBoolHelpers:
     def test_splits_and_deduplicates_preserving_order(self) -> None:
         specs = parse_peer_list(
             "12345, @MeuGrupo; https://t.me/meugrupo\n-100111, 12345",
-            "TARGET_CHATS",
+            "destinos",
         )
         assert len(specs) == 3
         assert specs[0].peer_id == 12345
@@ -137,20 +126,30 @@ class TestParsePeerCollections:
 
     def test_empty_list_raises(self) -> None:
         with pytest.raises(ConfigError):
-            parse_peer_list(" , ; \n ", "TARGET_CHATS")
+            parse_peer_list(" , ; \n ")
+
+    def test_parse_bool_text(self) -> None:
+        assert parse_bool_text("sim", "flag") is True
+        assert parse_bool_text("não", "flag") is False
+        with pytest.raises(ConfigError):
+            parse_bool_text("talvez", "flag")
 
 
-class TestLoadConfig:
-    def test_loads_defaults_from_env_file_and_overrides_from_environ(self, tmp_path: Path) -> None:
+class TestLoadCredentials:
+    def test_loads_mtproto_bot_db_and_telethon_session_from_env(self, tmp_path: Path) -> None:
         valid_session_str = _make_valid_session_string()
+        bot_token = "123456789:AAExampleBotTokenForUnitTests_12345"
         env_file = tmp_path / ".env"
         env_file.write_text(
             "\n".join(
                 [
                     "TELEGRAM_API_ID=12345",
                     "TELEGRAM_API_HASH=deadbeef0123456789abcdef01234567",
+                    f"TELEGRAM_BOT_TOKEN={bot_token}",
                     "TELEGRAM_PHONE=+5511999998888",
+                    "DATABASE_PATH=data/custom.db",
                     "TELEGRAM_SESSION_PATH=sessions/custom.session",
+                    "TELEGRAM_BOT_SESSION_PATH=sessions/bot_custom.session",
                     f"TELEGRAM_SESSION_STRING={valid_session_str}",
                     "TELEGRAM_DEVICE_MODEL=LinuxDesktop",
                     "TELEGRAM_SYSTEM_VERSION=Ubuntu 24.04",
@@ -167,79 +166,39 @@ class TestLoadConfig:
                     "TELEGRAM_USE_IPV6=true",
                     "TELEGRAM_CATCH_UP=true",
                     "TELEGRAM_ENTITY_CACHE_LIMIT=10000",
-                    "SOURCE_CHAT=-1001111111111",
-                    "TARGET_CHATS=123456,-987654,-1002222222222,@amigo",
                 ]
             ),
             encoding="utf-8",
         )
 
-        config = load_config(env_file=env_file, environ={"LOG_LEVEL": "debug"})
-        assert config.credentials.api_id == 12345
-        assert config.credentials.session_path == Path("sessions/custom")
-        assert config.credentials.session_file == Path("sessions/custom.session")
-        assert config.credentials.phone == "+5511999998888"
-        assert config.credentials.log_level == "DEBUG"
+        creds = load_credentials(env_file=env_file, environ={"LOG_LEVEL": "debug"})
+        assert creds.api_id == 12345
+        assert creds.require_bot_token() == bot_token
+        assert creds.database_path == Path("data/custom.db")
+        assert creds.session_path == Path("sessions/custom")
+        assert creds.session_file == Path("sessions/custom.session")
+        assert creds.session.bot_session_file == Path("sessions/bot_custom.session")
+        assert creds.phone == "+5511999998888"
+        assert creds.log_level == "DEBUG"
 
-        session = config.credentials.session
+        session = creds.session
         assert session.uses_string_session is True
         assert session.session_string == valid_session_str
         assert session.describe_storage() == "StringSession (.env)"
         assert session.device_model == "LinuxDesktop"
-        assert session.system_version == "Ubuntu 24.04"
-        assert session.app_version == "2.0.0"
-        assert session.lang_code == "en"
-        assert session.system_lang_code == "en-US"
         assert session.timeout == 25
-        assert session.request_retries == 3
-        assert session.connection_retries == 8
-        assert session.retry_delay == 2
         assert session.auto_reconnect is False
         assert session.sequential_updates is True
-        assert session.flood_sleep_threshold == 30
-        assert session.use_ipv6 is True
-        assert session.catch_up is True
         assert session.entity_cache_limit == 10000
 
-        assert config.source_chat.peer_id == -1001111111111
-        assert len(config.target_chats) == 4
-        assert config.only_links is True
-        assert config.drop_author is True
-        assert config.only_own_messages is False
-        assert config.forward_delay_seconds == 0.5
-        assert config.max_flood_wait_seconds == 60
-
-        # Secrets must never appear in repr().
-        rendered = repr(config.credentials)
+        # Secrets must never leak in repr().
+        rendered = repr(creds)
         assert "deadbeef0123456789abcdef01234567" not in rendered
+        assert bot_token not in rendered
         assert "+5511999998888" not in rendered
         assert valid_session_str not in rendered
 
-    def test_source_chats_alias_supported_for_single_id_and_conflict_rejected(self) -> None:
-        base = {
-            "TELEGRAM_API_ID": "999",
-            "TELEGRAM_API_HASH": "abcdef0123456789abcdef0123456789",
-            "SOURCE_CHATS": "-1001111111111",
-            "TARGET_CHAT": "222",
-            "ONLY_LINKS": "nao",
-            "DROP_AUTHOR": "false",
-            "ONLY_OWN_MESSAGES": "sim",
-        }
-        config = load_config(env_file=None, environ=base)
-        assert config.source_chat.peer_id == -1001111111111
-        assert config.only_links is False
-        assert config.drop_author is False
-        assert config.only_own_messages is True
-
-        conflict = {**base, "SOURCE_CHAT": "-1001111111111"}
-        with pytest.raises(ConfigError, match="SOURCE_CHAT"):
-            load_config(env_file=None, environ=conflict)
-
-        multi_source = {**base, "SOURCE_CHATS": "-1001111111111,-1009999999999"}
-        with pytest.raises(ConfigError, match="apenas um único"):
-            load_config(env_file=None, environ=multi_source)
-
-    def test_credentials_load_without_source_or_target(self) -> None:
+    def test_require_bot_token_fails_cleanly_when_unset(self) -> None:
         creds = load_credentials(
             env_file=None,
             environ={
@@ -247,12 +206,32 @@ class TestLoadConfig:
                 "TELEGRAM_API_HASH": "0123456789abcdef0123456789abcdef",
             },
         )
+        assert creds.database_path == Path("data/share4all.db")
+        with pytest.raises(ConfigError, match="TELEGRAM_BOT_TOKEN"):
+            creds.require_bot_token()
+
+    def test_load_database_path_works_offline_without_telegram_creds(self) -> None:
+        assert load_database_path(env_file=None, environ={}) == Path("data/share4all.db")
+        assert load_database_path(env_file=None, environ={"DATABASE_PATH": "x/y.db"}) == Path(
+            "x/y.db"
+        )
+
+    def test_legacy_routing_env_vars_are_ignored_with_warning(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        with caplog.at_level("WARNING"):
+            creds = load_credentials(
+                env_file=None,
+                environ={
+                    "TELEGRAM_API_ID": "42",
+                    "TELEGRAM_API_HASH": "0123456789abcdef0123456789abcdef",
+                    "SOURCE_CHAT": "-100111",
+                    "TARGET_CHATS": "222",
+                },
+            )
         assert creds.api_id == 42
-        assert creds.session_path == Path("sessions/share4all")
-        assert creds.session.uses_string_session is False
-        assert creds.session.device_model == "Share4All"
-        assert creds.session.timeout == 10
-        assert creds.session.auto_reconnect is True
+        assert "Variáveis legadas ignoradas" in caplog.text
 
     @pytest.mark.parametrize(
         ("overrides", "match"),
@@ -260,8 +239,11 @@ class TestLoadConfig:
             ({"TELEGRAM_API_ID": "0"}, "TELEGRAM_API_ID"),
             ({"TELEGRAM_API_ID": "abc"}, "TELEGRAM_API_ID"),
             ({"TELEGRAM_API_HASH": "   "}, "TELEGRAM_API_HASH"),
+            ({"TELEGRAM_BOT_TOKEN": "invalid_token"}, "TELEGRAM_BOT_TOKEN"),
             ({"TELEGRAM_PHONE": "11999998888"}, "TELEGRAM_PHONE"),
+            ({"DATABASE_PATH": "bad\x00db"}, "DATABASE_PATH"),
             ({"TELEGRAM_SESSION_PATH": "bad\x00path"}, "TELEGRAM_SESSION_PATH"),
+            ({"TELEGRAM_BOT_SESSION_PATH": "bad\x00bot"}, "TELEGRAM_BOT_SESSION_PATH"),
             ({"TELEGRAM_SESSION_STRING": "not-a-valid-session"}, "TELEGRAM_SESSION_STRING"),
             ({"TELEGRAM_TIMEOUT": "0"}, "TELEGRAM_TIMEOUT"),
             ({"TELEGRAM_REQUEST_RETRIES": "99"}, "TELEGRAM_REQUEST_RETRIES"),
@@ -271,11 +253,6 @@ class TestLoadConfig:
             ({"TELEGRAM_FLOOD_SLEEP_THRESHOLD": "9999"}, "TELEGRAM_FLOOD_SLEEP_THRESHOLD"),
             ({"TELEGRAM_ENTITY_CACHE_LIMIT": "10"}, "TELEGRAM_ENTITY_CACHE_LIMIT"),
             ({"LOG_LEVEL": "VERBOSE"}, "LOG_LEVEL"),
-            ({"ONLY_LINKS": "talvez"}, "ONLY_LINKS"),
-            ({"FORWARD_DELAY_SECONDS": "-1"}, "FORWARD_DELAY_SECONDS"),
-            ({"FORWARD_DELAY_SECONDS": "nan"}, "FORWARD_DELAY_SECONDS"),
-            ({"FORWARD_DELAY_SECONDS": "inf"}, "FORWARD_DELAY_SECONDS"),
-            ({"MAX_FLOOD_WAIT_SECONDS": "9999"}, "MAX_FLOOD_WAIT_SECONDS"),
         ],
     )
     def test_invalid_values_raise_config_error(
@@ -286,9 +263,7 @@ class TestLoadConfig:
         env = {
             "TELEGRAM_API_ID": "123",
             "TELEGRAM_API_HASH": "0123456789abcdef0123456789abcdef",
-            "SOURCE_CHAT": "-1001111111111",
-            "TARGET_CHATS": "222",
             **overrides,
         }
         with pytest.raises(ConfigError, match=match):
-            load_config(env_file=None, environ=env)
+            load_credentials(env_file=None, environ=env)

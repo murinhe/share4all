@@ -1,4 +1,4 @@
-"""Unit tests for Telethon MTProto client factory and StringSession export."""
+"""Unit tests for Telethon MTProto client factory, bot factory, and StringSession export."""
 
 from __future__ import annotations
 
@@ -8,8 +8,13 @@ import pytest
 from telethon.crypto import AuthKey
 from telethon.sessions import SQLiteSession, StringSession
 
-from share4all.client import AuthenticationError, build_telegram_client, export_session_string
-from share4all.config import TelegramCredentials, TelethonSessionConfig
+from share4all.client import (
+    AuthenticationError,
+    build_bot_client,
+    build_telegram_client,
+    export_session_string,
+)
+from share4all.config import ConfigError, TelegramCredentials, TelethonSessionConfig
 
 
 def _make_valid_session_string() -> str:
@@ -79,6 +84,29 @@ def test_build_telegram_client_prefers_string_session_without_creating_directory
     assert not session_dir.exists()
     assert isinstance(client.session, StringSession)
     assert export_session_string(client) == session_str
+
+
+def test_build_bot_client_requires_bot_token_and_uses_bot_session_path(tmp_path: Path) -> None:
+    missing_token = TelegramCredentials(
+        api_id=12345,
+        api_hash="0123456789abcdef0123456789abcdef",
+    )
+    with pytest.raises(ConfigError, match="TELEGRAM_BOT_TOKEN"):
+        build_bot_client(missing_token)
+
+    bot_path = tmp_path / "bot_sessions" / "panel_bot"
+    creds = TelegramCredentials(
+        api_id=12345,
+        api_hash="0123456789abcdef0123456789abcdef",
+        bot_token="123456789:AAExampleBotTokenForUnitTests_12345",
+        session=TelethonSessionConfig(bot_session_path=bot_path),
+    )
+    bot_client = build_bot_client(creds)
+    try:
+        assert bot_path.parent.exists()
+        assert isinstance(bot_client.session, SQLiteSession)
+    finally:
+        bot_client.session.close()
 
 
 def test_export_session_string_raises_when_unauthenticated() -> None:
