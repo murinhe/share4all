@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "share4all"
-version = "0.1.0"
-description = "Ferramenta prática de compartilhamento no Telegram via MTProto (userbot sem bot próprio)."
+version = "0.2.0"
+description = "Ferramenta de compartilhamento no Telegram via MTProto com perfis em SQLite e painel de botões no grupo."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
