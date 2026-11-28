@@ -1,4 +1,4 @@
-# Secrets and Telegram MTProto sessions (NEVER commit!)
+# Secrets, Telegram MTProto sessions, and local SQLite profile database (NEVER commit!)
 .env
 .env.*
 !.env.example
@@ -7,6 +7,12 @@
 *.session-wal
 *.session-shm
 sessions/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 
 # Logs
 *.log
