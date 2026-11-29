@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -19,8 +20,10 @@ logger = logging.getLogger(__name__)
 
 SleepFn = Callable[[float], Awaitable[None]]
 BatchCallback = Callable[[ProfileRecord, "ForwardBatchResult"], Awaitable[None]]
+ConfirmationCallback = Callable[["PendingConfirmation"], Awaitable[None]]
 
 _DEFAULT_DEDUP_CACHE_SIZE = 2048
+_DEFAULT_MAX_PENDING = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +37,19 @@ class TargetDeliveryResult:
 
 
 @dataclass(frozen=True, slots=True)
+class PendingConfirmation:
+    """Message or album held until the owner confirms or cancels in the control group."""
+
+    token: int
+    source_chat_id: int
+    message_ids: tuple[int, ...]
+    profile_id: int
+    profile_name: str
+    target_count: int
+    created_at: float
+
+
+@dataclass(frozen=True, slots=True)
 class ForwardBatchResult:
     """Structured outcome for processing a single message or media album."""
 
@@ -41,6 +57,7 @@ class ForwardBatchResult:
     message_ids: tuple[int, ...]
     profile_name: str | None = None
     skipped_reason: str | None = None
+    pending_token: int | None = None
     deliveries: tuple[TargetDeliveryResult, ...] = ()
 
     @property
@@ -95,6 +112,30 @@ def _is_command_message(message: Any) -> bool:
     return raw_text.lstrip().startswith("/")
 
 
+async def _is_bot_sender(message: Any, peers: PeerDirectory) -> bool:
+    """Return True if the message's sender is a Telegram bot account."""
+    sender = getattr(message, "sender", None)
+    if sender is not None:
+        return bool(getattr(sender, "bot", False))
+
+    get_sender = getattr(message, "get_sender", None)
+    if callable(get_sender):
+        try:
+            fetched = await get_sender()
+            if fetched is not None:
+                return bool(getattr(fetched, "bot", False))
+        except errors.RPCError as err:
+            logger.debug("Falha ao consultar remetente da mensagem: %s", err)
+
+    sender_id = getattr(message, "sender_id", None)
+    cache = getattr(peers, "cache", None)
+    if isinstance(sender_id, int) and cache is not None:
+        cached_sender = cache.entities_by_id.get(sender_id)
+        if cached_sender is not None:
+            return bool(getattr(cached_sender, "bot", False))
+    return False
+
+
 def _fallback_peer_from_record(record: TargetRecord) -> ResolvedPeer:
     try:
         kind = PeerKind(record.kind)
@@ -121,22 +162,108 @@ class ForwardingEngine:
         *,
         ignored_sender_ids: frozenset[int] = frozenset(),
         on_batch_completed: BatchCallback | None = None,
+        on_confirmation_requested: ConfirmationCallback | None = None,
         sleep: SleepFn = asyncio.sleep,
         dedup_cache_size: int = _DEFAULT_DEDUP_CACHE_SIZE,
+        max_pending_confirmations: int = _DEFAULT_MAX_PENDING,
     ) -> None:
         self._client = client
         self._store = store
         self._peers = peers
         self._ignored_sender_ids = ignored_sender_ids
         self._on_batch_completed = on_batch_completed
+        self._on_confirmation_requested = on_confirmation_requested
         self._sleep = sleep
         self._seen = _BoundedSeenMessages(max_size=dedup_cache_size)
+        self._max_pending = max(1, max_pending_confirmations)
+        self._pending: OrderedDict[int, PendingConfirmation] = OrderedDict()
+        self._next_pending_token = 1
         self._dispatch_lock = asyncio.Lock()
         self._stats = ForwardStats()
 
     @property
     def stats(self) -> ForwardStats:
         return self._stats
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    def get_pending(self, token: int) -> PendingConfirmation | None:
+        return self._pending.get(token)
+
+    def cancel_pending(self, token: int) -> PendingConfirmation | None:
+        """Atomically cancel and return a pending confirmation if still present."""
+        return self._pending.pop(token, None)
+
+    def _enqueue_pending(
+        self,
+        *,
+        source_chat_id: int,
+        message_ids: Sequence[int],
+        profile: ProfileRecord,
+    ) -> PendingConfirmation:
+        token = self._next_pending_token
+        self._next_pending_token += 1
+        pending = PendingConfirmation(
+            token=token,
+            source_chat_id=source_chat_id,
+            message_ids=tuple(message_ids),
+            profile_id=profile.id,
+            profile_name=profile.name,
+            target_count=len(profile.targets),
+            created_at=time.monotonic(),
+        )
+        self._pending[token] = pending
+        while len(self._pending) > self._max_pending:
+            self._pending.popitem(last=False)
+        return pending
+
+    async def confirm_pending(
+        self,
+        token: int,
+    ) -> tuple[PendingConfirmation | None, ProfileRecord | None, ForwardBatchResult | None]:
+        """Atomically consume a pending confirmation and forward the latest edited messages.
+
+        Because Telegram preserves `message_id` across edits, forwarding at
+        confirmation time always delivers the user's most recently edited content.
+        """
+        pending = self._pending.pop(token, None)
+        if pending is None:
+            return None, None, None
+
+        profile = self._store.get_profile_by_id(pending.profile_id)
+        if profile is None:
+            return pending, None, ForwardBatchResult(
+                source_chat_id=pending.source_chat_id,
+                message_ids=pending.message_ids,
+                profile_name=pending.profile_name,
+                skipped_reason="profile_deleted",
+            )
+        if not profile.targets:
+            return pending, profile, ForwardBatchResult(
+                source_chat_id=pending.source_chat_id,
+                message_ids=pending.message_ids,
+                profile_name=profile.name,
+                skipped_reason="no_targets",
+            )
+
+        async with self._dispatch_lock:
+            result = await self._execute_forward_batch(
+                source_peer_id=pending.source_chat_id,
+                profile=profile,
+                message_ids=pending.message_ids,
+            )
+
+        self._record_stats(profile, result)
+        logger.info(
+            "Envio confirmado — perfil %r (msg=%s): %d/%d destinatário(s) entregues.",
+            profile.name,
+            list(result.message_ids),
+            result.succeeded_count,
+            len(result.deliveries),
+        )
+        return pending, profile, result
 
     def register_handlers(self) -> None:
         """Attach Telethon NewMessage and Album listeners to the personal account client."""
@@ -162,12 +289,30 @@ class ForwardingEngine:
         self._client.add_event_handler(_on_new_message, events.NewMessage())
         self._client.add_event_handler(_on_album, events.Album())
 
+    async def _check_profile_filters(
+        self,
+        profile: ProfileRecord,
+        valid_messages: Sequence[Any],
+    ) -> str | None:
+        options = profile.options
+        if options.ignore_bots:
+            for msg in valid_messages:
+                if await _is_bot_sender(msg, self._peers):
+                    return "bot_sender"
+        if options.only_own_messages and not all(
+            bool(getattr(msg, "out", False)) for msg in valid_messages
+        ):
+            return "not_own_message"
+        if options.only_links and not any_message_has_link(valid_messages):
+            return "no_link"
+        return None
+
     async def handle_messages(
         self,
         chat_id: int,
         messages: Sequence[Any],
     ) -> ForwardBatchResult:
-        """Evaluate guards, active profile rules, and forward qualifying messages."""
+        """Evaluate guards, active profile rules, and forward (or queue for confirmation)."""
         valid_messages = [msg for msg in messages if isinstance(getattr(msg, "id", None), int)]
         raw_ids = tuple(int(msg.id) for msg in valid_messages)
         if not valid_messages:
@@ -199,23 +344,42 @@ class ForwardingEngine:
                 skipped_reason="no_targets",
             )
 
-        options = active_profile.options
-        if options.only_own_messages and not all(
-            bool(getattr(msg, "out", False)) for msg in valid_messages
-        ):
+        skip_reason = await self._check_profile_filters(active_profile, valid_messages)
+        if skip_reason is not None:
             return ForwardBatchResult(
                 chat_id,
                 raw_ids,
                 profile_name=active_profile.name,
-                skipped_reason="not_own_message",
+                skipped_reason=skip_reason,
             )
 
-        if options.only_links and not any_message_has_link(valid_messages):
+        if active_profile.options.confirm_before_forward:
+            async with self._dispatch_lock:
+                unseen_ids = self._seen.filter_unseen_and_mark(source_record.peer_id, raw_ids)
+                if not unseen_ids:
+                    return ForwardBatchResult(
+                        chat_id,
+                        raw_ids,
+                        profile_name=active_profile.name,
+                        skipped_reason="duplicate",
+                    )
+                pending = self._enqueue_pending(
+                    source_chat_id=source_record.peer_id,
+                    message_ids=unseen_ids,
+                    profile=active_profile,
+                )
+
+            if self._on_confirmation_requested is not None:
+                try:
+                    await self._on_confirmation_requested(pending)
+                except Exception as err:
+                    logger.warning("Falha ao enviar botão de confirmação no grupo: %s", err)
             return ForwardBatchResult(
-                chat_id,
-                raw_ids,
+                source_chat_id=source_record.peer_id,
+                message_ids=pending.message_ids,
                 profile_name=active_profile.name,
-                skipped_reason="no_link",
+                skipped_reason="awaiting_confirmation",
+                pending_token=pending.token,
             )
 
         async with self._dispatch_lock:
