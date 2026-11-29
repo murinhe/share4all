@@ -10,6 +10,9 @@ import signal
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
+
+from telethon import errors
 
 from share4all import __version__
 from share4all.bot_panel import BotControlPanel
@@ -26,7 +29,7 @@ from share4all.config import (
     parse_bool_text,
     parse_peer_spec,
 )
-from share4all.forwarder import ForwardingEngine
+from share4all.forwarder import ForwardingEngine, sync_migrated_source_chat
 from share4all.logging_setup import configure_logging
 from share4all.peers import PeerDirectory, PeerResolutionError, ResolvedPeer, list_account_dialogs
 from share4all.storage import ProfileRecord, ShareStore, StorageError, StoreSnapshot
@@ -141,8 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg = profile_sub.add_parser("config", help="Atualiza opções de envio de um perfil.")
     _add_env_arg(p_cfg)
     p_cfg.add_argument("name", type=str, help="Nome do perfil.")
-    p_cfg.add_argument("--only-links", type=str, default=None, help="true/false")
-    p_cfg.add_argument("--only-media", type=str, default=None, help="true/false")
+    p_cfg.add_argument("--ignore-links", type=str, default=None, help="true/false")
     p_cfg.add_argument("--drop-author", type=str, default=None, help="true/false")
     p_cfg.add_argument("--only-own", type=str, default=None, help="true/false")
     p_cfg.add_argument("--ignore-bots", type=str, default=None, help="true/false")
@@ -203,10 +205,10 @@ def format_profiles_overview(snapshot: StoreSnapshot) -> str:
         opts = profile.options
         lines.append(
             f"\n[{marker}] {profile.name} "
-            f"(only_links={opts.only_links}, only_media={opts.only_media}, "
-            f"drop_author={opts.drop_author}, only_own={opts.only_own_messages}, "
-            f"ignore_bots={opts.ignore_bots}, confirm={opts.confirm_before_forward}, "
-            f"delay={opts.forward_delay_seconds:g}s, max_flood={opts.max_flood_wait_seconds}s)"
+            f"(ignore_links={opts.ignore_links}, drop_author={opts.drop_author}, "
+            f"only_own={opts.only_own_messages}, ignore_bots={opts.ignore_bots}, "
+            f"confirm={opts.confirm_before_forward}, delay={opts.forward_delay_seconds:g}s, "
+            f"max_flood={opts.max_flood_wait_seconds}s)"
         )
         if not profile.targets:
             lines.append("    (sem destinos)")
@@ -381,14 +383,9 @@ def _cmd_profile_offline(args: argparse.Namespace, env_file: Path) -> int:
                 raise StorageError(f"Perfil {args.name!r} não encontrado.")
             updated = store.update_profile_options(
                 profile.id,
-                only_links=(
-                    parse_bool_text(args.only_links, "--only-links")
-                    if args.only_links is not None
-                    else None
-                ),
-                only_media=(
-                    parse_bool_text(args.only_media, "--only-media")
-                    if args.only_media is not None
+                ignore_links=(
+                    parse_bool_text(args.ignore_links, "--ignore-links")
+                    if args.ignore_links is not None
                     else None
                 ),
                 drop_author=(
@@ -419,6 +416,19 @@ def _cmd_profile_offline(args: argparse.Namespace, env_file: Path) -> int:
     raise ConfigError(f"Subcomando de perfil desconhecido: {sub!r}")
 
 
+async def _prime_source_chat_updates(
+    user_client: Any,
+    peers: PeerDirectory,
+    source_peer_id: int,
+) -> None:
+    """Touch the control group history once so Telegram actively streams supergroup updates."""
+    try:
+        resolved = await peers.resolve_peer_id(source_peer_id)
+        await user_client.get_messages(resolved.input_peer, limit=1)
+    except (PeerResolutionError, errors.RPCError) as err:
+        logger.debug("Não foi possível aquecer histórico do grupo remetente: %s", err)
+
+
 async def _cmd_run(env_file: Path, *, send_startup_panel: bool = True) -> int:
     credentials = load_credentials(env_file=env_file)
     credentials.require_bot_token()
@@ -435,6 +445,9 @@ async def _cmd_run(env_file: Path, *, send_startup_panel: bool = True) -> int:
 
             peers = PeerDirectory(user_client)
             await peers.warm()
+            synced_source = await sync_migrated_source_chat(store, peers)
+            if synced_source is not None:
+                await _prime_source_chat_updates(user_client, peers, synced_source.peer_id)
 
             panel = BotControlPanel(
                 bot_client=bot_client,
@@ -446,6 +459,7 @@ async def _cmd_run(env_file: Path, *, send_startup_panel: bool = True) -> int:
                 client=user_client,
                 store=store,
                 peers=peers,
+                owner_user_id=int(user_me.id),
                 ignored_sender_ids=frozenset({int(bot_me.id)}),
                 on_batch_completed=panel.notify_delivery,
                 on_confirmation_requested=panel.request_confirmation,
@@ -453,6 +467,7 @@ async def _cmd_run(env_file: Path, *, send_startup_panel: bool = True) -> int:
             panel.attach_engine(engine)
 
             engine.register_handlers()
+            engine.register_bot_reaction_handler(bot_client)
             panel.register_handlers()
             await panel.register_bot_commands()
 

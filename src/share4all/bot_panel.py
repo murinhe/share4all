@@ -113,8 +113,8 @@ def _help_text() -> str:
         "`/chats [busca]` — Lista chats da sua conta para adicionar com 1 clique",
         "`/config` — Abre botões das opções do perfil ativo",
         (
-            "`/config <chave> <valor>` — Chaves: `only_links`, `only_media`, "
-            "`drop_author`, `only_own`, `ignore_bots`, `confirm`, `delay`, `max_flood`"
+            "`/config <chave> <valor>` — Chaves: `ignore_links`, `drop_author`, "
+            "`only_own`, `ignore_bots`, `confirm`, `delay`, `max_flood`"
         ),
         "`/check [perfil]` — Valida remetente e destinos via MTProto",
         "`/status` — Mostra estado atual e contadores da sessão",
@@ -140,8 +140,7 @@ def render_main_panel(snapshot: StoreSnapshot) -> tuple[str, list[list[Any]]]:
         )
         opts = active.options
         opts_line = (
-            f"**Opções:** links={_bool_badge(opts.only_links)} | "
-            f"só_mídia={_bool_badge(opts.only_media)} | "
+            f"**Opções:** ignorar_links={_bool_badge(opts.ignore_links)} | "
             f"ocultar_autor={_bool_badge(opts.drop_author)} | "
             f"só_minhas={_bool_badge(opts.only_own_messages)} | "
             f"ignorar_bots={_bool_badge(opts.ignore_bots)} | "
@@ -262,8 +261,7 @@ def render_options_panel(profile: ProfileRecord) -> tuple[str, list[list[Any]]]:
     lines = [
         f"⚙️ **Opções do perfil `{profile.name}`**",
         "",
-        f"• **Somente links (`only_links`):** {_bool_badge(opts.only_links)}",
-        f"• **Só mídia / ignorar links (`only_media`):** {_bool_badge(opts.only_media)}",
+        f"• **Ignorar links (`ignore_links`):** {_bool_badge(opts.ignore_links)}",
         f"• **Ocultar remetente (`drop_author`):** {_bool_badge(opts.drop_author)}",
         f"• **Só minhas mensagens (`only_own`):** {_bool_badge(opts.only_own_messages)}",
         f"• **Ignorar bots no grupo (`ignore_bots`):** {_bool_badge(opts.ignore_bots)}",
@@ -276,14 +274,8 @@ def render_options_panel(profile: ProfileRecord) -> tuple[str, list[list[Any]]]:
     buttons = [
         [
             Button.inline(
-                f"🔗 Somente links: {_bool_badge(opts.only_links)}",
-                data=f"tg:{profile.id}:ol".encode(),
-            )
-        ],
-        [
-            Button.inline(
-                f"🖼 Só mídia (sem links): {_bool_badge(opts.only_media)}",
-                data=f"tg:{profile.id}:om".encode(),
+                f"🚫 Ignorar links: {_bool_badge(opts.ignore_links)}",
+                data=f"tg:{profile.id}:il".encode(),
             )
         ],
         [
@@ -331,10 +323,8 @@ def render_confirmation_prompt(pending: PendingConfirmation) -> tuple[str, list[
     lines = [
         f"⏳ **Confirmação de envio — Perfil `{pending.profile_name}`**",
         f"Pronto para encaminhar {item_label} para **{pending.target_count}** destino(s).",
+        "_Você pode editar sua mensagem acima antes de confirmar._",
     ]
-    if pending.drop_media_captions:
-        lines.append("📝 _A descrição da mídia será removida (link filtrado)._")
-    lines.append("_Você pode editar sua mensagem acima antes de confirmar._")
     buttons = [
         [
             Button.inline("✅ Confirmar envio", data=f"cf:{pending.token}".encode()),
@@ -755,8 +745,7 @@ class BotControlPanel:
         if len(rest) != 2:
             await event.reply(
                 "Uso: `/config` ou `/config "
-                "<only_links|only_media|drop_author|only_own|ignore_bots|confirm|delay|max_flood>"
-                " <valor>`"
+                "<ignore_links|drop_author|only_own|ignore_bots|confirm|delay|max_flood> <valor>`"
             )
             return
 
@@ -766,13 +755,9 @@ class BotControlPanel:
         await event.reply(f"✅ Opção `{key}` atualizada.\n\n{text}", buttons=buttons)
 
     def _apply_option_update(self, profile_id: int, key: str, raw_val: str) -> ProfileRecord:
-        if key in {"only_links", "links"}:
+        if key in {"ignore_links", "ignorar_links", "no_links"}:
             return self._store.update_profile_options(
-                profile_id, only_links=parse_bool_text(raw_val, "only_links")
-            )
-        if key in {"only_media", "media_only", "so_midia", "no_links"}:
-            return self._store.update_profile_options(
-                profile_id, only_media=parse_bool_text(raw_val, "only_media")
+                profile_id, ignore_links=parse_bool_text(raw_val, "ignore_links")
             )
         if key in {"drop_author", "ocultar_autor"}:
             return self._store.update_profile_options(
@@ -803,7 +788,7 @@ class BotControlPanel:
                 raise ConfigError(f"max_flood inválido: {raw_val!r}") from err
             return self._store.update_profile_options(profile_id, max_flood_wait_seconds=max_flood)
         raise ConfigError(
-            f"Opção desconhecida: {key!r}. Use: only_links, only_media, drop_author, "
+            f"Opção desconhecida: {key!r}. Use: ignore_links, drop_author, "
             "only_own, ignore_bots, confirm, delay, max_flood."
         )
 
@@ -1112,13 +1097,9 @@ class BotControlPanel:
         return profile
 
     def _toggle_option(self, profile: ProfileRecord, flag_key: str) -> ProfileRecord:
-        if flag_key == "ol":
+        if flag_key == "il":
             return self._store.update_profile_options(
-                profile.id, only_links=not profile.options.only_links
-            )
-        if flag_key == "om":
-            return self._store.update_profile_options(
-                profile.id, only_media=not profile.options.only_media
+                profile.id, ignore_links=not profile.options.ignore_links
             )
         if flag_key == "da":
             return self._store.update_profile_options(
