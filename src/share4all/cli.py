@@ -145,9 +145,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_env_arg(p_cfg)
     p_cfg.add_argument("name", type=str, help="Nome do perfil.")
     p_cfg.add_argument("--ignore-links", type=str, default=None, help="true/false")
+    p_cfg.add_argument("--ignore-bots", type=str, default=None, help="true/false")
     p_cfg.add_argument("--drop-author", type=str, default=None, help="true/false")
     p_cfg.add_argument("--only-own", type=str, default=None, help="true/false")
-    p_cfg.add_argument("--ignore-bots", type=str, default=None, help="true/false")
     p_cfg.add_argument("--confirm", type=str, default=None, help="true/false")
     p_cfg.add_argument("--delay", type=float, default=None, help="Atraso em segundos (0-300)")
     p_cfg.add_argument("--max-flood", type=int, default=None, help="Espera máxima FloodWait (s)")
@@ -192,7 +192,12 @@ def format_profiles_overview(snapshot: StoreSnapshot) -> str:
     else:
         lines.append("Grupo remetente: não configurado (use `set-source` ou `/setgroup` no grupo)")
 
-    status = "Pausado" if snapshot.paused else "Ativo"
+    if snapshot.paused:
+        status = "Pausado"
+    elif snapshot.active_profile is None:
+        status = "Inativo"
+    else:
+        status = "Ativo"
     active_name = snapshot.active_profile.name if snapshot.active_profile else "nenhum"
     lines.append(f"Perfil ativo: {active_name} ({status})")
 
@@ -205,8 +210,8 @@ def format_profiles_overview(snapshot: StoreSnapshot) -> str:
         opts = profile.options
         lines.append(
             f"\n[{marker}] {profile.name} "
-            f"(ignore_links={opts.ignore_links}, drop_author={opts.drop_author}, "
-            f"only_own={opts.only_own_messages}, ignore_bots={opts.ignore_bots}, "
+            f"(ignore_links={opts.ignore_links}, ignore_bots={opts.ignore_bots}, "
+            f"drop_author={opts.drop_author}, only_own={opts.only_own_messages}, "
             f"confirm={opts.confirm_before_forward}, delay={opts.forward_delay_seconds:g}s, "
             f"max_flood={opts.max_flood_wait_seconds}s)"
         )
@@ -288,16 +293,26 @@ async def _cmd_check(env_file: Path, profile_name: str | None) -> int:
     async with open_telegram_client(credentials) as client:
         peers = PeerDirectory(client)
         await peers.warm()
-        resolved_source = await peers.resolve_peer_id(snap.source_chat.peer_id, use_cached=False)
+        resolved_source = await peers.resolve_peer_id(
+            snap.source_chat.peer_id,
+            use_cached=False,
+            refresh_on_miss=False,
+        )
         print(f"Remetente OK: {resolved_source.display_summary()}")
         if peers.has_noforwards(resolved_source.peer_id):
             print("AVISO: o grupo remetente possui proteção contra encaminhamento (noforwards).")
 
         print(f"\nPerfil: {profile.name} ({len(profile.targets)} destino(s))")
+        if not profile.targets:
+            print("AVISO: nenhum destino configurado neste perfil.")
         failed = 0
         for target in profile.targets:
             try:
-                resolved_target = await peers.resolve_peer_id(target.peer_id, use_cached=False)
+                resolved_target = await peers.resolve_peer_id(
+                    target.peer_id,
+                    use_cached=False,
+                    refresh_on_miss=False,
+                )
                 print(f"  [OK]   {resolved_target.display_summary()}")
             except PeerResolutionError as err:
                 failed += 1
@@ -310,7 +325,18 @@ async def _cmd_check(env_file: Path, profile_name: str | None) -> int:
     return 0
 
 
+def _split_target_tokens(raw_items: Sequence[str]) -> list[str]:
+    tokens: list[str] = []
+    for item in raw_items:
+        tokens.extend(part.strip() for part in item.split(",") if part.strip())
+    return tokens
+
+
 async def _cmd_profile_add(env_file: Path, name: str, raw_targets: Sequence[str]) -> int:
+    tokens = _split_target_tokens(raw_targets)
+    if not tokens:
+        raise ConfigError("Informe ao menos um destino válido.")
+    specs = [parse_peer_spec(token) for token in tokens]
     credentials = load_credentials(env_file=env_file)
     configure_logging(credentials.log_level)
     with ShareStore(credentials.database_path) as store:
@@ -318,15 +344,10 @@ async def _cmd_profile_add(env_file: Path, name: str, raw_targets: Sequence[str]
         if profile is None:
             raise StorageError(f"Perfil {name!r} não encontrado.")
 
-        tokens: list[str] = []
-        for item in raw_targets:
-            tokens.extend(part.strip() for part in item.split(",") if part.strip())
-
         async with open_telegram_client(credentials) as client:
             peers = PeerDirectory(client)
             await peers.warm()
-            for token in tokens:
-                spec = parse_peer_spec(token)
+            for spec in specs:
                 resolved = await peers.resolve(spec)
                 record, created = store.add_target(
                     profile.id,
@@ -369,7 +390,15 @@ def _cmd_profile_offline(args: argparse.Namespace, env_file: Path) -> int:
             profile = store.get_profile_by_name(args.name)
             if profile is None:
                 raise StorageError(f"Perfil {args.name!r} não encontrado.")
-            for query in args.targets:
+            queries = _split_target_tokens(args.targets)
+            if not queries:
+                raise ConfigError("Informe ao menos um destino válido para remover.")
+            seen_queries: set[str] = set()
+            for query in queries:
+                norm_query = query.lower()
+                if norm_query in seen_queries:
+                    continue
+                seen_queries.add(norm_query)
                 match = store.find_target_in_profile(profile.id, query)
                 if match is None:
                     print(f"Não encontrado em '{profile.name}': {query}")
@@ -378,6 +407,22 @@ def _cmd_profile_offline(args: argparse.Namespace, env_file: Path) -> int:
                 print(f"Removido de '{profile.name}': {match.display_summary()}")
             return 0
         if sub == "config":
+            if all(
+                opt is None
+                for opt in (
+                    args.ignore_links,
+                    args.ignore_bots,
+                    args.drop_author,
+                    args.only_own,
+                    args.confirm,
+                    args.delay,
+                    args.max_flood,
+                )
+            ):
+                raise ConfigError(
+                    "Informe ao menos uma opção (--ignore-links, --ignore-bots, --drop-author, "
+                    "--only-own, --confirm, --delay ou --max-flood)."
+                )
             profile = store.get_profile_by_name(args.name)
             if profile is None:
                 raise StorageError(f"Perfil {args.name!r} não encontrado.")
@@ -411,7 +456,14 @@ def _cmd_profile_offline(args: argparse.Namespace, env_file: Path) -> int:
                 forward_delay_seconds=args.delay,
                 max_flood_wait_seconds=args.max_flood,
             )
-            print(f"Opções atualizadas para '{updated.name}': {updated.options}")
+            opts = updated.options
+            print(
+                f"Opções atualizadas para '{updated.name}': "
+                f"ignore_links={opts.ignore_links}, ignore_bots={opts.ignore_bots}, "
+                f"drop_author={opts.drop_author}, only_own={opts.only_own_messages}, "
+                f"confirm={opts.confirm_before_forward}, delay={opts.forward_delay_seconds:g}s, "
+                f"max_flood={opts.max_flood_wait_seconds}s"
+            )
             return 0
     raise ConfigError(f"Subcomando de perfil desconhecido: {sub!r}")
 
@@ -441,7 +493,10 @@ async def _cmd_run(env_file: Path, *, send_startup_panel: bool = True) -> int:
         ):
             user_me = await user_client.get_me()
             bot_me = await bot_client.get_me()
-            assert user_me is not None and bot_me is not None
+            if user_me is None or bot_me is None:
+                raise AuthenticationError(
+                    "Falha ao obter identidade autenticada da conta pessoal ou do bot."
+                )
 
             peers = PeerDirectory(user_client)
             await peers.warm()
@@ -454,6 +509,7 @@ async def _cmd_run(env_file: Path, *, send_startup_panel: bool = True) -> int:
                 store=store,
                 peers=peers,
                 owner_user_id=int(user_me.id),
+                bot_username=getattr(bot_me, "username", None),
             )
             engine = ForwardingEngine(
                 client=user_client,
@@ -502,6 +558,10 @@ async def _cmd_run(env_file: Path, *, send_startup_panel: bool = True) -> int:
                 )
                 if shutdown_task in done:
                     logger.info("Sinal de encerramento recebido. Desconectando clientes...")
+                else:
+                    logger.warning(
+                        "Conexão Telegram encerrada inesperadamente. Desconectando clientes..."
+                    )
                 await asyncio.gather(
                     user_client.disconnect(),
                     bot_client.disconnect(),
