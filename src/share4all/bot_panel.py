@@ -41,22 +41,22 @@ _DELAY_PRESETS: tuple[float, ...] = (0.0, 0.5, 1.0, 2.0, 5.0)
 _MAX_SEARCH_TOKENS = 64
 
 BOT_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("menu", "Painel interativo com botões para selecionar perfil"),
-    ("profiles", "Lista perfis com botões de seleção"),
-    ("use", "Ativa um perfil: /use <nome> ou /use off"),
-    ("newprofile", "Cria um perfil: /newprofile <nome>"),
-    ("delprofile", "Remove um perfil: /delprofile <nome>"),
-    ("add", "Adiciona destino(s) ao perfil ativo: /add <id/@user/link>"),
-    ("remove", "Remove destino do perfil ativo: /remove <id/@user>"),
-    ("targets", "Lista e gerencia destinos do perfil ativo"),
-    ("config", "Ajusta opções do perfil ativo com botões ou texto"),
-    ("chats", "Lista chats da sua conta para adicionar com 1 clique"),
-    ("check", "Valida remetente e destinos do perfil ativo"),
-    ("status", "Exibe estado atual e estatísticas de envios"),
-    ("pause", "Pausa o encaminhamento automático"),
-    ("resume", "Retoma o encaminhamento automático"),
-    ("setgroup", "Define este grupo como grupo de controle/remetente"),
-    ("help", "Mostra ajuda dos comandos"),
+    ("menu", "Abrir painel principal"),
+    ("profiles", "Alternar entre perfis"),
+    ("use", "Ativar perfil ou pausar (/use <nome|off>)"),
+    ("newprofile", "Criar novo perfil"),
+    ("delprofile", "Remover perfil"),
+    ("add", "Adicionar destino(s) ao perfil"),
+    ("remove", "Remover destino do perfil"),
+    ("targets", "Gerenciar destinos do perfil"),
+    ("config", "Configurar opções do perfil"),
+    ("chats", "Selecionar chats da sua conta"),
+    ("check", "Validar origem e destinos"),
+    ("status", "Estado atual e métricas da sessão"),
+    ("pause", "Pausar encaminhamentos"),
+    ("resume", "Retomar encaminhamentos"),
+    ("setgroup", "Definir este grupo como controle"),
+    ("help", "Lista de comandos"),
 )
 
 
@@ -94,82 +94,105 @@ def _extract_profile_flag(args: list[str]) -> tuple[str | None, list[str]]:
     return None, args
 
 
-def _bool_badge(value: bool) -> str:
-    return "SIM" if value else "NÃO"
+def _toggle_dot(value: bool) -> str:
+    return "🟢" if value else "⚪"
+
+
+def _kind_tag(kind_label: str) -> str:
+    mapping = {
+        "Perfil": "P",
+        "Grupo": "G",
+        "Supergrupo": "SG",
+        "Canal": "C",
+    }
+    return mapping.get(kind_label, kind_label[:2].upper())
+
+
+def _format_active_rules(profile: ProfileRecord) -> str:
+    opts = profile.options
+    enabled: list[str] = []
+    if opts.ignore_links:
+        enabled.append("`Ignorar links`")
+    if opts.ignore_bots:
+        enabled.append("`Ignorar bots`")
+    if opts.drop_author:
+        enabled.append("`Ocultar autor`")
+    if opts.only_own_messages:
+        enabled.append("`Só minhas`")
+    if opts.confirm_before_forward:
+        enabled.append("`Confirmar`")
+    return " · ".join(enabled) if enabled else "_Padrão (sem filtros)_"
 
 
 def _help_text() -> str:
     lines = [
-        "**Share4All — Comandos no Grupo**",
+        "**Share4All · Comandos**",
         "",
-        "`/menu` — Abre painel interativo com botões dos perfis",
-        "`/newprofile <nome>` — Cria um novo perfil",
-        "`/delprofile <nome>` — Remove um perfil",
-        "`/use <nome>` ou `/use off` — Troca o perfil ativo ou pausa",
-        "`/add <id/@user/link ...>` — Adiciona destino(s) ao perfil ativo",
-        "`/add -p <perfil> <destinos...>` — Adiciona em um perfil específico",
-        "`/remove <id/@user>` — Remove destino do perfil ativo",
-        "`/targets [perfil]` — Lista destinos com botões para remover",
-        "`/chats [busca]` — Lista chats da sua conta para adicionar com 1 clique",
-        "`/config` — Abre botões das opções do perfil ativo",
+        "**Perfis**",
+        "• `/menu` — Painel principal",
+        "• `/newprofile <nome>` — Criar perfil",
+        "• `/delprofile <nome>` — Remover perfil",
+        "• `/use <nome|off>` — Ativar perfil ou pausar",
+        "",
+        "**Destinos**",
+        "• `/chats [busca]` — Adicionar/remover chats com 1 toque",
+        "• `/add [-p perfil] <id/@user/link>` — Adicionar destino(s)",
+        "• `/remove [-p perfil] <id/@user>` — Remover destino",
+        "• `/targets [perfil]` — Listar e remover destinos",
+        "",
+        "**Opções & Controle**",
         (
-            "`/config <chave> <valor>` — Chaves: `ignore_links`, `drop_author`, "
-            "`only_own`, `ignore_bots`, `confirm`, `delay`, `max_flood`"
+            "• `/config [chave valor]` — Ajustar opções (`ignore_links`, `drop_author`, "
+            "`only_own`, `ignore_bots`, `confirm`, `delay`, `max_flood`)"
         ),
-        "`/check [perfil]` — Valida remetente e destinos via MTProto",
-        "`/status` — Mostra estado atual e contadores da sessão",
-        "`/pause` / `/resume` — Pausa ou retoma encaminhamentos",
-        "`/setgroup` — Define este grupo como grupo remetente do Share4All",
+        "• `/check [perfil]` — Validar origem e destinos",
+        "• `/status` — Estado e métricas da sessão",
+        "• `/pause` · `/resume` — Pausar ou retomar envios",
+        "• `/setgroup` — Definir este grupo como controle",
     ]
     return "\n".join(lines)
 
 
 def render_main_panel(snapshot: StoreSnapshot) -> tuple[str, list[list[Any]]]:
     """Render the main profile selector panel text and inline keyboard buttons."""
-    source_line = (
-        f"**Grupo remetente:** `{snapshot.source_chat.title}` (`{snapshot.source_chat.peer_id}`)"
+    active = snapshot.active_profile
+    if active is None:
+        header_status = "Inativo"
+    elif snapshot.paused:
+        header_status = "⏸ Pausado"
+    else:
+        header_status = "🟢 Ativo"
+
+    source_value = (
+        f"`{snapshot.source_chat.title}`"
         if snapshot.source_chat is not None
-        else "**Grupo remetente:** não definido (envie `/setgroup` neste grupo)"
+        else "_não definido (`/setgroup`)_"
     )
 
-    active = snapshot.active_profile
-    if active is not None:
-        status_label = "⏸ Pausado" if snapshot.paused else "▶️ Ativo"
-        active_line = (
-            f"**Perfil ativo:** `{active.name}` ({len(active.targets)} destino(s)) — {status_label}"
-        )
-        opts = active.options
-        opts_line = (
-            f"**Opções:** ignorar_links={_bool_badge(opts.ignore_links)} | "
-            f"ocultar_autor={_bool_badge(opts.drop_author)} | "
-            f"só_minhas={_bool_badge(opts.only_own_messages)} | "
-            f"ignorar_bots={_bool_badge(opts.ignore_bots)} | "
-            f"confirmar={_bool_badge(opts.confirm_before_forward)} | "
-            f"delay={opts.forward_delay_seconds:g}s"
-        )
-    else:
-        active_line = "**Perfil ativo:** nenhum selecionado"
-        opts_line = "_Crie um perfil com `/newprofile <nome>` ou selecione abaixo._"
-
     lines = [
-        "📌 **Share4All — Painel de Perfis**",
-        source_line,
-        active_line,
-        opts_line,
+        f"**Share4All** · {header_status}",
+        "",
+        f"**Grupo:** {source_value}",
     ]
-    if snapshot.profiles:
-        lines.append("\nSelecione um perfil abaixo para ativar:")
+    if active is not None:
+        target_count = len(active.targets)
+        delay_str = f"{active.options.forward_delay_seconds:g}s"
+        lines.append(f"**Perfil:** `{active.name}` · {target_count} destino(s) · `{delay_str}`")
+        lines.append(f"**Regras:** {_format_active_rules(active)}")
     else:
-        lines.append(
-            "\nNenhum perfil criado ainda. Use `/newprofile <nome>` para criar o primeiro."
-        )
+        lines.append("**Perfil:** _nenhum selecionado_")
+
+    if snapshot.profiles:
+        lines.append("\n_Selecione um perfil abaixo:_")
+    else:
+        lines.append("\n_Crie o primeiro perfil com `/newprofile <nome>`._")
 
     buttons: list[list[Any]] = []
     row: list[Any] = []
     for profile in snapshot.profiles:
         is_active = snapshot.active_profile_id == profile.id
-        marker = "⏸ " if (is_active and snapshot.paused) else ("✅ " if is_active else "")
-        label = f"{marker}{_truncate(profile.name, 18)} ({len(profile.targets)})"
+        marker = "⏸ " if (is_active and snapshot.paused) else ("● " if is_active else "○ ")
+        label = f"{marker}{_truncate(profile.name, 16)} ({len(profile.targets)})"
         row.append(Button.inline(label, data=f"u:{profile.id}".encode()))
         if len(row) == 2:
             buttons.append(row)
@@ -177,28 +200,31 @@ def render_main_panel(snapshot: StoreSnapshot) -> tuple[str, list[list[Any]]]:
     if row:
         buttons.append(row)
 
-    pause_label = "▶️ Retomar envios" if snapshot.paused else "⏸ Pausar envios"
+    pause_label = "▶ Retomar" if snapshot.paused else "⏸ Pausar"
     if active is not None:
         buttons.append(
             [
-                Button.inline("📋 Destinos", data=f"t:{active.id}:0".encode()),
-                Button.inline("⚙️ Opções", data=f"c:{active.id}".encode()),
+                Button.inline(
+                    f"Destinos ({len(active.targets)})",
+                    data=f"t:{active.id}:0".encode(),
+                ),
+                Button.inline("Opções", data=f"c:{active.id}".encode()),
             ]
         )
         buttons.append(
             [
-                Button.inline("💬 Chats da conta", data=b"ch:0:0"),
-                Button.inline("🔍 Validar", data=b"ck"),
+                Button.inline("Chats da conta", data=b"ch:0:0"),
+                Button.inline("Validar", data=b"ck"),
             ]
         )
         buttons.append(
             [
                 Button.inline(pause_label, data=b"ps"),
-                Button.inline("🔄 Atualizar", data=b"m"),
+                Button.inline("Atualizar", data=b"m"),
             ]
         )
     else:
-        buttons.append([Button.inline("🔄 Atualizar", data=b"m")])
+        buttons.append([Button.inline("Atualizar", data=b"m")])
 
     return "\n".join(lines), buttons
 
@@ -215,24 +241,25 @@ def render_targets_panel(
     start = page * _TARGETS_PAGE_SIZE
     slice_items = profile.targets[start : start + _TARGETS_PAGE_SIZE]
 
+    page_hint = f" · Pág. {page + 1}/{total_pages}" if total_pages > 1 else ""
     lines = [
-        f"📋 **Destinos do perfil `{profile.name}`** ({total} total)",
+        f"**Destinos · `{profile.name}`** ({total}{page_hint})",
     ]
     if not slice_items:
-        lines.append("\nNenhum destino neste perfil.")
-        lines.append("Use `/add <id/@user/link>` ou clique em **💬 Chats da conta**.")
+        lines.append("\nNenhum destino configurado neste perfil.")
+        lines.append("_Use `/add <id/@user/link>` ou toque em **Chats da conta**._")
     else:
         lines.append("")
         for idx, target in enumerate(slice_items, start=start + 1):
             lines.append(f"{idx}. {target.display_summary()}")
-        lines.append("\nToque em um destino abaixo para removê-lo:")
+        lines.append("\n_Toque em um destino abaixo para remover._")
 
     buttons: list[list[Any]] = []
     for target in slice_items:
         buttons.append(
             [
                 Button.inline(
-                    f"🗑 {_truncate(target.title, 28)}",
+                    f"✕ {_truncate(target.title, 28)}",
                     data=f"rm:{profile.id}:{target.id}:{page}".encode(),
                 )
             ]
@@ -240,75 +267,67 @@ def render_targets_panel(
 
     nav: list[Any] = []
     if page > 0:
-        nav.append(Button.inline("◀️ Anterior", data=f"t:{profile.id}:{page - 1}".encode()))
+        nav.append(Button.inline("← Anterior", data=f"t:{profile.id}:{page - 1}".encode()))
     if page < total_pages - 1:
-        nav.append(Button.inline("Próxima ▶️", data=f"t:{profile.id}:{page + 1}".encode()))
+        nav.append(Button.inline("Próxima →", data=f"t:{profile.id}:{page + 1}".encode()))
     if nav:
         buttons.append(nav)
 
     buttons.append(
         [
-            Button.inline("💬 Chats da conta", data=b"ch:0:0"),
-            Button.inline("⬅️ Voltar ao painel", data=b"m"),
+            Button.inline("Chats da conta", data=b"ch:0:0"),
+            Button.inline("← Painel", data=b"m"),
         ]
     )
     return "\n".join(lines), buttons
 
 
 def render_options_panel(profile: ProfileRecord) -> tuple[str, list[list[Any]]]:
-    """Render per-profile forwarding options with interactive toggle buttons."""
+    """Render per-profile forwarding options with compact 2-column toggle buttons."""
     opts = profile.options
     lines = [
-        f"⚙️ **Opções do perfil `{profile.name}`**",
+        f"**Opções · `{profile.name}`**",
         "",
-        f"• **Ignorar links (`ignore_links`):** {_bool_badge(opts.ignore_links)}",
-        f"• **Ocultar remetente (`drop_author`):** {_bool_badge(opts.drop_author)}",
-        f"• **Só minhas mensagens (`only_own`):** {_bool_badge(opts.only_own_messages)}",
-        f"• **Ignorar bots no grupo (`ignore_bots`):** {_bool_badge(opts.ignore_bots)}",
-        f"• **Confirmar antes de enviar (`confirm`):** {_bool_badge(opts.confirm_before_forward)}",
-        f"• **Atraso entre envios (`delay`):** `{opts.forward_delay_seconds:g}s`",
-        f"• **Espera máx. FloodWait (`max_flood`):** `{opts.max_flood_wait_seconds}s`",
+        "🟢 Ativo · ⚪ Desativado",
+        (
+            f"**Delay:** `{opts.forward_delay_seconds:g}s` · "
+            f"**FloodWait máx.:** `{opts.max_flood_wait_seconds}s`"
+        ),
         "",
-        "_Toque nos botões abaixo para alternar ou use `/config <chave> <valor>`._",
+        "_Toque para alternar ou use `/config <chave> <valor>`._",
     ]
     buttons = [
         [
             Button.inline(
-                f"🚫 Ignorar links: {_bool_badge(opts.ignore_links)}",
+                f"{_toggle_dot(opts.ignore_links)} Ignorar links",
                 data=f"tg:{profile.id}:il".encode(),
-            )
-        ],
-        [
+            ),
             Button.inline(
-                f"🕵️ Ocultar autor: {_bool_badge(opts.drop_author)}",
-                data=f"tg:{profile.id}:da".encode(),
-            )
-        ],
-        [
-            Button.inline(
-                f"👤 Só minhas msgs: {_bool_badge(opts.only_own_messages)}",
-                data=f"tg:{profile.id}:oo".encode(),
-            )
-        ],
-        [
-            Button.inline(
-                f"🤖 Ignorar bots: {_bool_badge(opts.ignore_bots)}",
+                f"{_toggle_dot(opts.ignore_bots)} Ignorar bots",
                 data=f"tg:{profile.id}:ib".encode(),
-            )
+            ),
         ],
         [
             Button.inline(
-                f"✋ Confirmar envio: {_bool_badge(opts.confirm_before_forward)}",
+                f"{_toggle_dot(opts.drop_author)} Ocultar autor",
+                data=f"tg:{profile.id}:da".encode(),
+            ),
+            Button.inline(
+                f"{_toggle_dot(opts.only_own_messages)} Só minhas",
+                data=f"tg:{profile.id}:oo".encode(),
+            ),
+        ],
+        [
+            Button.inline(
+                f"{_toggle_dot(opts.confirm_before_forward)} Confirmar",
                 data=f"tg:{profile.id}:cf".encode(),
-            )
-        ],
-        [
+            ),
             Button.inline(
-                f"⏱ Delay entre envios: {opts.forward_delay_seconds:g}s (trocar)",
+                f"⏱ Delay: {opts.forward_delay_seconds:g}s",
                 data=f"dl:{profile.id}".encode(),
-            )
+            ),
         ],
-        [Button.inline("⬅️ Voltar ao painel", data=b"m")],
+        [Button.inline("← Painel", data=b"m")],
     ]
     return "\n".join(lines), buttons
 
@@ -316,19 +335,19 @@ def render_options_panel(profile: ProfileRecord) -> tuple[str, list[list[Any]]]:
 def render_confirmation_prompt(pending: PendingConfirmation) -> tuple[str, list[list[Any]]]:
     """Render the in-group confirmation prompt allowing edits before forwarding."""
     item_label = (
-        f"álbum ({len(pending.message_ids)} itens)"
+        f"Álbum ({len(pending.message_ids)} itens)"
         if len(pending.message_ids) > 1
-        else "mensagem"
+        else "Mensagem"
     )
     lines = [
-        f"⏳ **Confirmação de envio — Perfil `{pending.profile_name}`**",
-        f"Pronto para encaminhar {item_label} para **{pending.target_count}** destino(s).",
-        "_Você pode editar sua mensagem acima antes de confirmar._",
+        f"**Confirmar envio · `{pending.profile_name}`**",
+        f"{item_label} → **{pending.target_count}** destino(s)",
+        "_Você pode editar sua mensagem antes de confirmar._",
     ]
     buttons = [
         [
-            Button.inline("✅ Confirmar envio", data=f"cf:{pending.token}".encode()),
-            Button.inline("❌ Cancelar", data=f"cx:{pending.token}".encode()),
+            Button.inline("✓ Enviar", data=f"cf:{pending.token}".encode()),
+            Button.inline("✕ Cancelar", data=f"cx:{pending.token}".encode()),
         ]
     ]
     return "\n".join(lines), buttons
@@ -352,11 +371,12 @@ def render_chats_browser(
     slice_items = eligible[start : start + _CHATS_PAGE_SIZE]
     member_ids = {target.peer_id for target in profile.targets}
 
-    filter_suffix = f" | filtro: `{search_query}`" if search_query else ""
+    filter_suffix = f" · busca: `{search_query}`" if search_query else ""
     lines = [
-        f"💬 **Chats da sua conta → perfil `{profile.name}`**",
-        f"Página {page + 1}/{total_pages} ({total} chat(s){filter_suffix})",
-        "Toque para adicionar (`⬜`) ou remover (`✅`) do perfil:",
+        f"**Chats da Conta · `{profile.name}`**",
+        f"Página {page + 1}/{total_pages} · {total} chat(s){filter_suffix}",
+        "",
+        "_Toque para adicionar (`⬜`) ou remover (`✅`)._",
     ]
     if not slice_items:
         lines.append("\nNenhum chat encontrado.")
@@ -365,23 +385,23 @@ def render_chats_browser(
     for peer in slice_items:
         in_profile = peer.peer_id in member_ids
         icon = "✅" if in_profile else "⬜"
-        tag = f"[{peer.kind.value[:4]}]"
-        label = f"{icon} {tag} {_truncate(peer.title, 22)}"
+        tag = f"[{_kind_tag(peer.kind.value)}]"
+        label = f"{icon} {tag} {_truncate(peer.title, 24)}"
         payload = f"ac:{profile.id}:{peer.peer_id}:{page}:{search_token}".encode()
         buttons.append([Button.inline(label, data=payload)])
 
     nav: list[Any] = []
     if page > 0:
-        nav.append(Button.inline("◀️ Anterior", data=f"ch:{page - 1}:{search_token}".encode()))
+        nav.append(Button.inline("← Anterior", data=f"ch:{page - 1}:{search_token}".encode()))
     if page < total_pages - 1:
-        nav.append(Button.inline("Próxima ▶️", data=f"ch:{page + 1}:{search_token}".encode()))
+        nav.append(Button.inline("Próxima →", data=f"ch:{page + 1}:{search_token}".encode()))
     if nav:
         buttons.append(nav)
 
     buttons.append(
         [
-            Button.inline("📋 Ver destinos", data=f"t:{profile.id}:0".encode()),
-            Button.inline("⬅️ Voltar ao painel", data=b"m"),
+            Button.inline(f"Destinos ({len(profile.targets)})", data=f"t:{profile.id}:0".encode()),
+            Button.inline("← Painel", data=b"m"),
         ]
     )
     return "\n".join(lines), buttons
@@ -458,8 +478,8 @@ class BotControlPanel:
         total = len(result.deliveries)
         if result.failed_count == 0:
             return (
-                f"✅ **[{profile_name}]** Encaminhado para "
-                f"**{result.succeeded_count}/{total}** destinatário(s)."
+                f"✓ **`{profile_name}`** · Encaminhado para "
+                f"**{result.succeeded_count}/{total}** destino(s)."
             )
         failed_names = ", ".join(
             f"{item.target.title} ({item.error or 'erro'})"
@@ -467,7 +487,7 @@ class BotControlPanel:
             if not item.ok
         )
         return (
-            f"⚠️ **[{profile_name}]** {result.succeeded_count}/{total} entregues. "
+            f"⚠ **`{profile_name}`** · **{result.succeeded_count}/{total}** entregues · "
             f"Falhas: {_truncate(failed_names, 220)}"
         )
 
@@ -544,13 +564,13 @@ class BotControlPanel:
         try:
             await self._dispatch_command(event, command, args)
         except (ConfigError, StorageError, PeerResolutionError) as err:
-            await event.reply(f"❌ {err}")
+            await event.reply(f"✕ {err}")
         except errors.RPCError as err:
-            await event.reply(f"❌ Erro do Telegram: {err}")
+            await event.reply(f"✕ Erro do Telegram: {err}")
 
     async def _dispatch_command(self, event: Any, command: str, args: list[str]) -> None:
         if command in {"start", "help"}:
-            await event.reply(_help_text(), buttons=[[Button.inline("📌 Abrir painel", data=b"m")]])
+            await event.reply(_help_text(), buttons=[[Button.inline("Abrir painel", data=b"m")]])
             return
         if command in {"menu", "profiles"}:
             text, buttons = render_main_panel(self._store.snapshot())
@@ -573,7 +593,7 @@ class BotControlPanel:
         if command == "resume":
             self._store.set_paused(False)
             text, buttons = render_main_panel(self._store.snapshot())
-            await event.reply(f"▶️ Encaminhamento retomado.\n\n{text}", buttons=buttons)
+            await event.reply(f"▶ Encaminhamento retomado.\n\n{text}", buttons=buttons)
             return
         if command == "add":
             await self._cmd_add(event, args)
@@ -613,7 +633,7 @@ class BotControlPanel:
     async def _handle_setgroup(self, event: Any, chat_id: int) -> None:
         if chat_id == self._owner_user_id:
             await event.reply(
-                "❌ Execute `/setgroup` dentro de um grupo/supergrupo, não no privado."
+                "✕ Execute `/setgroup` dentro de um grupo/supergrupo, não no privado."
             )
             return
         resolved = await self._peers.resolve_peer_id(chat_id, use_cached=False)
@@ -624,18 +644,17 @@ class BotControlPanel:
         )
         text, buttons = render_main_panel(self._store.snapshot())
         await event.reply(
-            f"✅ Grupo remetente definido para **{resolved.title}** "
-            f"(`{resolved.peer_id}`).\n\n{text}",
+            f"✓ Grupo remetente definido para **{resolved.title}**.\n\n{text}",
             buttons=buttons,
         )
 
     async def _cmd_newprofile(self, event: Any, args: list[str]) -> None:
         if len(args) != 1:
-            await event.reply("Uso: `/newprofile <nome>` (ex: `/newprofile amigos`)")
+            await event.reply("Uso: `/newprofile <nome>` (ex.: `/newprofile amigos`)")
             return
         profile = self._store.create_profile(args[0])
         text, buttons = render_main_panel(self._store.snapshot())
-        await event.reply(f"✅ Perfil `{profile.name}` criado.\n\n{text}", buttons=buttons)
+        await event.reply(f"✓ Perfil `{profile.name}` criado.\n\n{text}", buttons=buttons)
 
     async def _cmd_delprofile(self, event: Any, args: list[str]) -> None:
         if len(args) != 1:
@@ -643,7 +662,7 @@ class BotControlPanel:
             return
         removed = self._store.delete_profile_by_name(args[0])
         text, buttons = render_main_panel(self._store.snapshot())
-        await event.reply(f"🗑 Perfil `{removed.name}` removido.\n\n{text}", buttons=buttons)
+        await event.reply(f"✕ Perfil `{removed.name}` removido.\n\n{text}", buttons=buttons)
 
     async def _cmd_use(self, event: Any, args: list[str]) -> None:
         if len(args) != 1:
@@ -659,7 +678,7 @@ class BotControlPanel:
         profile = self._store.set_active_profile_by_name(target)
         text, buttons = render_main_panel(self._store.snapshot())
         await event.reply(
-            f"✅ Perfil ativo alterado para `{profile.name}`.\n\n{text}",
+            f"✓ Perfil ativo: `{profile.name}`.\n\n{text}",
             buttons=buttons,
         )
 
@@ -695,15 +714,16 @@ class BotControlPanel:
             except (ConfigError, StorageError, PeerResolutionError) as err:
                 error_lines.append(f"• `{token}`: {err}")
 
-        lines = [f"**Perfil `{profile.name}`:**"]
+        lines = [f"**Destinos atualizados · `{profile.name}`**"]
         if added_lines:
+            lines.append("")
             lines.extend(added_lines)
         if error_lines:
-            lines.append("\n**Erros:**")
+            lines.append("\n**Erros**")
             lines.extend(error_lines)
         await event.reply(
             "\n".join(lines),
-            buttons=[[Button.inline("📋 Ver destinos", data=f"t:{profile.id}:0".encode())]],
+            buttons=[[Button.inline("Ver destinos", data=f"t:{profile.id}:0".encode())]],
         )
 
     async def _cmd_remove(self, event: Any, args: list[str]) -> None:
@@ -725,7 +745,7 @@ class BotControlPanel:
         parts: list[str] = []
         if removed:
             removed_list = "\n".join(f"• {r}" for r in removed)
-            parts.append(f"🗑 Removido(s) de `{profile.name}`:\n{removed_list}")
+            parts.append(f"✕ Removido(s) de `{profile.name}`:\n{removed_list}")
         if missing:
             parts.append("Não encontrado(s): " + ", ".join(missing))
         await event.reply("\n\n".join(parts))
@@ -752,7 +772,7 @@ class BotControlPanel:
         key, raw_val = rest[0].strip().lower(), rest[1].strip()
         updated = self._apply_option_update(profile.id, key, raw_val)
         text, buttons = render_options_panel(updated)
-        await event.reply(f"✅ Opção `{key}` atualizada.\n\n{text}", buttons=buttons)
+        await event.reply(f"✓ Opção `{key}` atualizada.\n\n{text}", buttons=buttons)
 
     def _apply_option_update(self, profile_id: int, key: str, raw_val: str) -> ProfileRecord:
         if key in {"ignore_links", "ignorar_links", "no_links"}:
@@ -810,64 +830,70 @@ class BotControlPanel:
 
     async def _build_check_report(self, profile: ProfileRecord) -> str:
         source = self._store.get_source_chat()
-        lines = [f"🔍 **Validação MTProto — Perfil `{profile.name}`**", ""]
+        lines = [f"**Validação · `{profile.name}`**", "", "**Origem**"]
         if source is None:
-            lines.append("❌ Grupo remetente não configurado (`/setgroup`).")
+            lines.append("✕ Grupo de controle não configurado (`/setgroup`).")
             return "\n".join(lines)
 
         try:
             resolved_src = await self._peers.resolve_peer_id(source.peer_id, use_cached=False)
-            lines.append(f"✅ Remetente: {resolved_src.display_summary()}")
+            lines.append(f"✓ {resolved_src.display_summary()}")
             if self._peers.has_noforwards(resolved_src.peer_id):
-                lines.append("⚠️ Aviso: o grupo remetente possui `noforwards` ativado.")
+                lines.append("⚠ O grupo de controle possui `noforwards` ativado.")
         except PeerResolutionError as err:
-            lines.append(f"❌ Remetente (`{source.peer_id}`): {err}")
+            lines.append(f"✕ Origem (`{source.peer_id}`): {err}")
 
         if not profile.targets:
-            lines.append("\n⚠️ Nenhum destino configurado neste perfil.")
+            lines.append("\n⚠ Nenhum destino configurado neste perfil.")
             return "\n".join(lines)
 
-        lines.append("\n**Destinatários:**")
+        lines.append(f"\n**Destinos ({len(profile.targets)})**")
         ok_count = 0
         for target in profile.targets:
             try:
                 resolved_t = await self._peers.resolve_peer_id(target.peer_id, use_cached=False)
                 ok_count += 1
-                lines.append(f"✅ {resolved_t.display_summary()}")
+                lines.append(f"✓ {resolved_t.display_summary()}")
             except PeerResolutionError as err:
-                lines.append(f"❌ {target.title} (`{target.peer_id}`): {err}")
+                lines.append(f"✕ {target.title} (`{target.peer_id}`): {err}")
 
-        lines.append(f"\nResultado: **{ok_count}/{len(profile.targets)}** válido(s).")
+        lines.append(f"\n**Resumo:** **{ok_count}/{len(profile.targets)}** válido(s).")
         return "\n".join(lines)
 
     async def _cmd_check(self, event: Any, args: list[str]) -> None:
         profile = self._resolve_target_profile(args[0] if args else None)
         report = await self._build_check_report(profile)
-        await event.reply(report, buttons=[[Button.inline("⬅️ Voltar ao painel", data=b"m")]])
+        await event.reply(report, buttons=[[Button.inline("← Painel", data=b"m")]])
 
     async def _cmd_status(self, event: Any) -> None:
         snap = self._store.snapshot()
         stats: ForwardStats | None = self._stats_provider() if self._stats_provider else None
         active = snap.active_profile
-        source_title = snap.source_chat.title if snap.source_chat else "não definido"
+        source_title = f"`{snap.source_chat.title}`" if snap.source_chat else "_não definido_"
+        state_label = "⏸ Pausado" if snap.paused else "🟢 Ativo"
+        active_label = (
+            f"`{active.name}` ({len(active.targets)} destino(s))"
+            if active is not None
+            else "_nenhum_"
+        )
         lines = [
-            "📊 **Share4All — Status**",
-            f"• **Grupo remetente:** {source_title}",
-            f"• **Perfis cadastrados:** {len(snap.profiles)}",
-            f"• **Perfil ativo:** {active.name if active else 'nenhum'}"
-            + (f" ({len(active.targets)} destino(s))" if active else ""),
-            f"• **Estado:** {'⏸ Pausado' if snap.paused else '▶️ Ativo'}",
+            "**Share4All · Status**",
+            "",
+            f"• **Estado:** {state_label}",
+            f"• **Grupo:** {source_title}",
+            f"• **Perfil ativo:** {active_label}",
+            f"• **Perfis:** {len(snap.profiles)} cadastrado(s)",
         ]
         if stats is not None:
             lines.append(
-                f"• **Nesta sessão:** {stats.batches_forwarded} envio(s), "
-                f"{stats.deliveries_succeeded} entregue(s), {stats.deliveries_failed} falha(s)"
+                f"• **Sessão:** {stats.batches_forwarded} envio(s) · "
+                f"{stats.deliveries_succeeded} entregue(s) · {stats.deliveries_failed} falha(s)"
             )
             if stats.last_profile_name and stats.last_summary:
                 lines.append(
                     f"• **Último envio:** `{stats.last_profile_name}` ({stats.last_summary})"
                 )
-        await event.reply("\n".join(lines), buttons=[[Button.inline("📌 Abrir painel", data=b"m")]])
+        await event.reply("\n".join(lines), buttons=[[Button.inline("Abrir painel", data=b"m")]])
 
     # ------------------------------------------------------------------
     # Inline Button Callback Router
@@ -1016,7 +1042,7 @@ class BotControlPanel:
                 await event.answer("Nenhum perfil ativo para validar.", alert=True)
                 return
             report = await self._build_check_report(active)
-            await self._safe_edit(event, report, [[Button.inline("⬅️ Voltar ao painel", data=b"m")]])
+            await self._safe_edit(event, report, [[Button.inline("← Painel", data=b"m")]])
             await event.answer("Validação concluída")
             return
 
@@ -1048,28 +1074,28 @@ class BotControlPanel:
         if result.skipped_reason == "profile_deleted":
             await self._bot.send_message(
                 pending.source_chat_id,
-                f"❌ Perfil `{pending.profile_name}` foi removido antes da confirmação.",
+                f"✕ Perfil `{pending.profile_name}` foi removido antes da confirmação.",
                 reply_to=reply_to,
             )
             return
         if result.skipped_reason == "no_targets":
             await self._bot.send_message(
                 pending.source_chat_id,
-                f"⚠️ Perfil `{pending.profile_name}` não possui destinos configurados.",
+                f"⚠ Perfil `{pending.profile_name}` não possui destinos configurados.",
                 reply_to=reply_to,
             )
             return
         if result.skipped_reason == "source_resolution_failed":
             await self._bot.send_message(
                 pending.source_chat_id,
-                "❌ Não foi possível resolver o grupo remetente para encaminhar.",
+                "✕ Não foi possível resolver o grupo de controle para encaminhar.",
                 reply_to=reply_to,
             )
             return
         if result.skipped_reason is not None:
             await self._bot.send_message(
                 pending.source_chat_id,
-                f"⚠️ **[{pending.profile_name}]** Envio ignorado após verificação "
+                f"⚠ **`{pending.profile_name}`** · Envio ignorado após verificação "
                 f"({result.skipped_reason}).",
                 reply_to=reply_to,
             )
