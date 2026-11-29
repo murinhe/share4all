@@ -17,7 +17,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 
 
@@ -49,6 +49,8 @@ class ProfileOptions:
     only_links: bool = True
     drop_author: bool = True
     only_own_messages: bool = False
+    ignore_bots: bool = False
+    confirm_before_forward: bool = False
     forward_delay_seconds: float = 0.5
     max_flood_wait_seconds: int = 60
 
@@ -186,6 +188,10 @@ class ShareStore:
                     drop_author INTEGER NOT NULL DEFAULT 1 CHECK (drop_author IN (0, 1)),
                     only_own_messages INTEGER NOT NULL DEFAULT 0
                         CHECK (only_own_messages IN (0, 1)),
+                    ignore_bots INTEGER NOT NULL DEFAULT 0
+                        CHECK (ignore_bots IN (0, 1)),
+                    confirm_before_forward INTEGER NOT NULL DEFAULT 0
+                        CHECK (confirm_before_forward IN (0, 1)),
                     forward_delay_seconds REAL NOT NULL DEFAULT 0.5
                         CHECK (forward_delay_seconds >= 0.0 AND forward_delay_seconds <= 300.0),
                     max_flood_wait_seconds INTEGER NOT NULL DEFAULT 60
@@ -221,6 +227,7 @@ class ShareStore:
                     ON profile_targets(profile_id);
                 """
             )
+            self._migrate_profiles_columns()
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO app_state (id, paused, updated_at)
@@ -229,6 +236,23 @@ class ShareStore:
                 (now,),
             )
             self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
+
+    def _migrate_profiles_columns(self) -> None:
+        """Idempotently add v2 profile columns to existing v1 SQLite databases."""
+        existing_cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(profiles)").fetchall()
+        }
+        if "ignore_bots" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE profiles ADD COLUMN ignore_bots INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (ignore_bots IN (0, 1))"
+            )
+        if "confirm_before_forward" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE profiles ADD COLUMN confirm_before_forward INTEGER NOT NULL "
+                "DEFAULT 0 CHECK (confirm_before_forward IN (0, 1))"
+            )
 
     # ------------------------------------------------------------------
     # App state (control/source group, active profile, pause flag)
@@ -366,15 +390,18 @@ class ShareStore:
                     """
                     INSERT INTO profiles (
                         name, only_links, drop_author, only_own_messages,
+                        ignore_bots, confirm_before_forward,
                         forward_delay_seconds, max_flood_wait_seconds,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cleaned,
                         1 if opts.only_links else 0,
                         1 if opts.drop_author else 0,
                         1 if opts.only_own_messages else 0,
+                        1 if opts.ignore_bots else 0,
+                        1 if opts.confirm_before_forward else 0,
                         opts.forward_delay_seconds,
                         opts.max_flood_wait_seconds,
                         now,
@@ -414,6 +441,8 @@ class ShareStore:
         only_links: bool | None = None,
         drop_author: bool | None = None,
         only_own_messages: bool | None = None,
+        ignore_bots: bool | None = None,
+        confirm_before_forward: bool | None = None,
         forward_delay_seconds: float | None = None,
         max_flood_wait_seconds: int | None = None,
     ) -> ProfileRecord:
@@ -428,6 +457,14 @@ class ShareStore:
                 existing.options.only_own_messages
                 if only_own_messages is None
                 else only_own_messages
+            ),
+            ignore_bots=(
+                existing.options.ignore_bots if ignore_bots is None else ignore_bots
+            ),
+            confirm_before_forward=(
+                existing.options.confirm_before_forward
+                if confirm_before_forward is None
+                else confirm_before_forward
             ),
             forward_delay_seconds=(
                 existing.options.forward_delay_seconds
@@ -446,6 +483,7 @@ class ShareStore:
                 """
                 UPDATE profiles
                 SET only_links = ?, drop_author = ?, only_own_messages = ?,
+                    ignore_bots = ?, confirm_before_forward = ?,
                     forward_delay_seconds = ?, max_flood_wait_seconds = ?, updated_at = ?
                 WHERE id = ?
                 """,
@@ -453,6 +491,8 @@ class ShareStore:
                     1 if updated.only_links else 0,
                     1 if updated.drop_author else 0,
                     1 if updated.only_own_messages else 0,
+                    1 if updated.ignore_bots else 0,
+                    1 if updated.confirm_before_forward else 0,
                     updated.forward_delay_seconds,
                     updated.max_flood_wait_seconds,
                     now,
@@ -510,6 +550,8 @@ class ShareStore:
                 only_links=bool(row["only_links"]),
                 drop_author=bool(row["drop_author"]),
                 only_own_messages=bool(row["only_own_messages"]),
+                ignore_bots=bool(row["ignore_bots"]),
+                confirm_before_forward=bool(row["confirm_before_forward"]),
                 forward_delay_seconds=float(row["forward_delay_seconds"]),
                 max_flood_wait_seconds=int(row["max_flood_wait_seconds"]),
             ),
