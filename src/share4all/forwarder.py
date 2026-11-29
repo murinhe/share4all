@@ -354,7 +354,7 @@ class ForwardingEngine:
             profile_id=profile.id,
             profile_name=profile.name,
             target_count=len(profile.targets),
-            created_at=time.monotonic(),
+            created_at=self._clock(),
         )
         self._pending[token] = pending
         while len(self._pending) > self._max_pending:
@@ -366,24 +366,27 @@ class ForwardingEngine:
         source_peer: ResolvedPeer,
         pending: PendingConfirmation,
         profile: ProfileRecord,
-    ) -> str | None:
+    ) -> tuple[str | None, tuple[int, ...]]:
         """Re-check edited messages before confirming so edits respect `ignore_links`."""
         get_messages = getattr(self._client, "get_messages", None)
         if not callable(get_messages):
-            return None
+            return None, pending.message_ids
         try:
             fetched = await get_messages(source_peer.input_peer, ids=list(pending.message_ids))
         except errors.RPCError as err:
             logger.debug("Não foi possível reler mensagem antes de confirmar: %s", err)
-            return None
+            return None, pending.message_ids
 
         items = [fetched] if not isinstance(fetched, list) else fetched
         live_messages = [msg for msg in items if msg is not None]
         if not live_messages:
-            return "message_deleted"
+            return "message_deleted", ()
         if profile.options.ignore_links and any_message_has_link(live_messages):
-            return "link_ignored"
-        return None
+            return "link_ignored", ()
+        live_ids = tuple(
+            int(msg.id) for msg in live_messages if isinstance(getattr(msg, "id", None), int)
+        )
+        return None, live_ids or pending.message_ids
 
     async def forward_claimed(
         self,
@@ -419,7 +422,9 @@ class ForwardingEngine:
                 skipped_reason="source_resolution_failed",
             )
 
-        skip_reason = await self._check_pending_edited_messages(source_peer, pending, profile)
+        skip_reason, live_ids = await self._check_pending_edited_messages(
+            source_peer, pending, profile
+        )
         if skip_reason is not None:
             return profile, ForwardBatchResult(
                 source_chat_id=pending.source_chat_id,
@@ -432,9 +437,12 @@ class ForwardingEngine:
             result = await self._execute_forward_batch(
                 source_peer_id=pending.source_chat_id,
                 profile=profile,
-                message_ids=pending.message_ids,
+                message_ids=live_ids,
                 resolved_source=source_peer,
             )
+
+        if result.skipped_reason is not None or not result.deliveries:
+            return profile, result
 
         self._record_stats(profile, result)
         logger.info(
@@ -656,6 +664,12 @@ class ForwardingEngine:
             if msg is not None and isinstance(getattr(msg, "id", None), int)
         ]
 
+    def _can_repost_now(self) -> bool:
+        if self._store.is_paused():
+            return False
+        active = self._store.get_active_profile()
+        return active is not None and bool(active.targets)
+
     async def _repost_reacted_bot_message(
         self,
         source_peer: ResolvedPeer,
@@ -663,6 +677,8 @@ class ForwardingEngine:
         *,
         pre_fetched_msg: Any | None = None,
     ) -> ForwardBatchResult | None:
+        if not self._can_repost_now():
+            return None
         target_msg = (
             pre_fetched_msg
             if pre_fetched_msg is not None
@@ -693,13 +709,17 @@ class ForwardingEngine:
         pre_fetched_msg: Any | None = None,
     ) -> ForwardBatchResult | None:
         source_record = await self._resolve_matching_source(chat_id)
-        if source_record is None or self._store.is_paused():
+        if source_record is None:
             return None
 
         reactions_are_min = raw_reactions is None or bool(getattr(raw_reactions, "min", False))
-        if not reactions_are_min and not await self._record_added_own_reaction(
-            chat_id, msg_id, raw_reactions
-        ):
+        if not reactions_are_min:
+            # Always keep the own-reaction baseline synchronized even when paused/inactive
+            # so removals/additions during pause never cause stale triggers after resume.
+            added = await self._record_added_own_reaction(chat_id, msg_id, raw_reactions)
+            if not added or not self._can_repost_now():
+                return None
+        elif not self._can_repost_now():
             return None
 
         try:
@@ -759,10 +779,15 @@ class ForwardingEngine:
             return None
         reactions = getattr(message, "reactions", None)
         msg_id = getattr(message, "id", None)
-        if reactions is None or not isinstance(msg_id, int) or msg_id <= 0:
+        if not isinstance(msg_id, int) or msg_id <= 0:
+            return None
+        resolved_chat_id = int(chat_id)
+        if reactions is None:
+            async with self._reaction_lock:
+                self._own_reactions.record_and_added(resolved_chat_id, msg_id, frozenset())
             return None
         return await self._process_user_reactions(
-            chat_id=int(chat_id),
+            chat_id=resolved_chat_id,
             msg_id=msg_id,
             raw_reactions=reactions,
             pre_fetched_msg=message,
@@ -786,14 +811,14 @@ class ForwardingEngine:
             return None
 
         source_record = await self._resolve_matching_source(chat_id)
-        if source_record is None or self._store.is_paused():
+        if source_record is None:
             return None
 
         old_keys = _extract_reaction_list_keys(getattr(update, "old_reactions", None))
         new_keys = _extract_reaction_list_keys(getattr(update, "new_reactions", None))
         async with self._reaction_lock:
             added_vs_cache = self._own_reactions.record_and_added(chat_id, msg_id, new_keys)
-        if not (new_keys - old_keys) or not added_vs_cache:
+        if not (new_keys - old_keys) or not added_vs_cache or not self._can_repost_now():
             return None
 
         try:
@@ -841,6 +866,9 @@ class ForwardingEngine:
         ):
             return ForwardBatchResult(chat_id, raw_ids, skipped_reason="ignored_sender")
 
+        if any(_is_service_message(msg) for msg in valid_messages):
+            return ForwardBatchResult(chat_id, raw_ids, skipped_reason="service_message")
+
         if any(_is_command_message(msg) for msg in valid_messages):
             return ForwardBatchResult(chat_id, raw_ids, skipped_reason="command")
 
@@ -887,7 +915,14 @@ class ForwardingEngine:
                 try:
                     await self._on_confirmation_requested(pending)
                 except Exception as err:
+                    self._pending.pop(pending.token, None)
                     logger.warning("Falha ao enviar botão de confirmação no grupo: %s", err)
+                    return ForwardBatchResult(
+                        source_chat_id=source_record.peer_id,
+                        message_ids=pending.message_ids,
+                        profile_name=active_profile.name,
+                        skipped_reason="confirmation_request_failed",
+                    )
             return ForwardBatchResult(
                 source_chat_id=source_record.peer_id,
                 message_ids=pending.message_ids,
@@ -912,6 +947,9 @@ class ForwardingEngine:
                 message_ids=unseen_ids,
             )
 
+        if result.skipped_reason is not None or not result.deliveries:
+            return result
+
         self._record_stats(active_profile, result)
         logger.info(
             "Perfil %r (msg=%s): %d/%d destinatário(s) entregues.",
@@ -933,7 +971,7 @@ class ForwardingEngine:
         self._stats.deliveries_failed += result.failed_count
         self._stats.last_profile_name = profile.name
         self._stats.last_summary = (
-            f"{result.succeeded_count}/{len(result.deliveries)} entregues"
+            f"{result.succeeded_count}/{len(result.deliveries)} entregue(s)"
         )
 
     async def _execute_forward_batch(
@@ -1001,6 +1039,14 @@ class ForwardingEngine:
                 fallback = _fallback_peer_from_record(record)
                 logger.warning("Destinatário %s indisponível: %s", fallback.display_summary(), err)
                 deliveries.append(TargetDeliveryResult(target=fallback, ok=False, error=str(err)))
+                continue
+
+            if target_peer.peer_id == source.peer_id:
+                logger.warning(
+                    "Destinatário %s resolveu para o próprio grupo remetente; ignorando para "
+                    "evitar loop.",
+                    target_peer.display_summary(),
+                )
                 continue
 
             await self._wait_for_pacing(options.forward_delay_seconds)
