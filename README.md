@@ -11,7 +11,7 @@ Ferramenta de compartilhamento no Telegram combinando **MTProto (sua conta pesso
   - **Grupos básicos** (privados ou públicos)
   - **Supergrupos e canais** (privados ou públicos, por ID, link `t.me/c/...` ou convite `t.me/+...`)
   - **Mensagens Salvas** (`me`)
-- **Banco SQLite leve (`data/share4all.db`):** guarda o grupo remetente, todos os perfis, os destinatários de cada perfil e as opções individuais de cada perfil (`only_links`, `drop_author`, `only_own_messages`, `delay`, `max_flood_wait_seconds`). O `.env` guarda apenas credenciais e sessão do Telethon.
+- **Banco SQLite leve (`data/share4all.db`):** guarda o grupo remetente, todos os perfis, os destinatários de cada perfil e as opções individuais de cada perfil (`only_links`, `drop_author`, `only_own_messages`, `ignore_bots`, `confirm_before_forward`, `delay`, `max_flood_wait_seconds`). O `.env` guarda apenas credenciais e sessão do Telethon.
 
 ---
 
@@ -59,7 +59,7 @@ Na primeira execução, o Telethon solicitará o código de login (e 2FA, se hab
    - **Trocar o perfil ativo** com 1 clique (todo link colado no grupo vai automaticamente para o perfil selecionado)
    - **💬 Chats da conta**: navegar nos seus perfis privados, grupos e supergrupos e adicionar/remover com 1 clique (sem precisar copiar IDs)
    - **📋 Destinos**: visualizar e remover destinatários do perfil ativo
-   - **⚙️ Opções**: ligar/desligar `only_links`, `drop_author`, `only_own` e ajustar `delay` **por perfil**
+   - **⚙️ Opções**: ligar/desligar `only_links`, `drop_author`, `only_own`, `ignore_bots` (ignora mensagens enviadas por outros bots no grupo), `confirm` (exibe botões **✅ Confirmar envio / ❌ Cancelar** para permitir editar a mensagem antes do envio) e ajustar `delay` **por perfil**
    - **🔍 Validar**: testar a resolução MTProto do remetente e de todos os destinos do perfil ativo
    - **⏸ Pausar / ▶️ Retomar**: pausar envios temporariamente
 
@@ -77,7 +77,7 @@ Na primeira execução, o Telethon solicitará o código de login (e 2FA, se hab
 | `/remove <id/@user>` | Remove destino do perfil ativo (ou `/remove -p <perfil> ...`) |
 | `/targets [perfil]` | Lista destinos com botões de remoção |
 | `/chats [busca]` | Lista chats da conta pessoal com botões para adicionar/remover |
-| `/config [chave valor]` | Abre botões de opções ou altera `only_links`, `drop_author`, `only_own`, `delay`, `max_flood` |
+| `/config [chave valor]` | Abre botões de opções ou altera `only_links`, `drop_author`, `only_own`, `ignore_bots`, `confirm`, `delay`, `max_flood` |
 | `/check [perfil]` | Valida remetente e destinos via MTProto |
 | `/status` | Mostra estado atual e estatísticas de entregas da sessão |
 | `/pause` / `/resume` | Pausa ou retoma encaminhamentos |
@@ -104,7 +104,7 @@ uv run share4all profile delete <NOME>
 uv run share4all profile use <NOME|off>
 uv run share4all profile add <NOME> <DEST1> [DEST2 ...]
 uv run share4all profile remove <NOME> <DEST1> [DEST2 ...]
-uv run share4all profile config <NOME> [--only-links true|false] [--drop-author true|false] [--only-own true|false] [--delay 0.5] [--max-flood 60]
+uv run share4all profile config <NOME> [--only-links true|false] [--drop-author true|false] [--only-own true|false] [--ignore-bots true|false] [--confirm true|false] [--delay 0.5] [--max-flood 60]
 ```
 
 ---
