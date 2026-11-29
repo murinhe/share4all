@@ -179,6 +179,19 @@ class TestShareStore:
             assert store.find_target_in_profile(p.id, "2000000009") is not None
             assert store.find_target_in_profile(p.id, "@SG_TEST") is not None
 
+            # Lookup also supports `me` / `self` for Saved Messages targets.
+            store.add_target(
+                p.id,
+                peer_id=777,
+                raw_spec="me",
+                title="Eu",
+                kind="Mensagens Salvas",
+                is_public=False,
+            )
+            saved = store.find_target_in_profile(p.id, "me")
+            assert saved is not None and saved.peer_id == 777
+            assert store.find_target_in_profile(p.id, "SELF") == saved
+
             # Selecting an active profile automatically unpauses.
             store.set_paused(True)
             assert store.is_paused() is True
@@ -318,3 +331,30 @@ class TestShareStore:
             # Creating a new profile on a migrated DB must succeed cleanly.
             created = store.create_profile("Novo", ProfileOptions(ignore_links=True))
             assert created.options.ignore_links is True
+
+    def test_find_target_supports_tme_urls_raw_spec_and_atomic_toggle_paused(self) -> None:
+        with ShareStore(":memory:") as store:
+            profile = store.create_profile("Tech")
+            store.add_target(
+                profile.id,
+                peer_id=-1002000000009,
+                raw_spec="https://t.me/+SecretInvite99",
+                title="Grupo Privado",
+                kind="Supergrupo",
+                is_public=True,
+                username="sg_test",
+            )
+
+            assert store.find_target_in_profile(profile.id, "https://t.me/SG_TEST") is not None
+            assert (
+                store.find_target_in_profile(profile.id, "https://t.me/c/2000000009/42") is not None
+            )
+            assert (
+                store.find_target_in_profile(profile.id, "https://t.me/+SecretInvite99") is not None
+            )
+
+            assert store.is_paused() is False
+            assert store.toggle_paused() is True
+            assert store.is_paused() is True
+            assert store.toggle_paused() is False
+            assert store.is_paused() is False

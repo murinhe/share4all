@@ -13,6 +13,7 @@ from telethon.tl import types
 from share4all.config import parse_peer_spec
 from share4all.peers import (
     EntityWarmCache,
+    PeerDirectory,
     PeerKind,
     PeerResolutionError,
     classify_entity,
@@ -66,6 +67,7 @@ class FakeTelegramClient:
             marked_id = _ch_id(key.channel_id)
             if marked_id in self._entities:
                 return self._entities[marked_id]
+            raise ValueError(f"Could not find entity {key!r}")
         if key in self._entities:
             return self._entities[key]
         raise ValueError(f"Could not find entity {key!r}")
@@ -397,5 +399,100 @@ class TestListAccountDialogs:
         filtered = await list_account_dialogs(client, search="ofertas")
         assert [d.peer_id for d in filtered] == [_ch_id(1200000001)]
 
+        at_filtered = await list_account_dialogs(client, search="@ofertas_tech")
+        assert [d.peer_id for d in at_filtered] == [_ch_id(1200000001)]
+
         limited = await list_account_dialogs(client, limit=1)
         assert len(limited) == 1
+
+    async def test_migration_and_input_entity_errors_wrapped_as_peer_resolution_error(
+        self,
+    ) -> None:
+        me = _make_user(10, first_name="Eu", is_self=True)
+        old_group = _make_basic_group(
+            555,
+            "Migrado Sem Acesso",
+            migrated_to=types.InputChannel(channel_id=1777777777, access_hash=17777777770),
+        )
+        client = FakeTelegramClient(me=me, dialogs=[old_group])
+        cache = await warm_entity_cache(client)
+
+        with pytest.raises(PeerResolutionError, match="migrado"):
+            await resolve_peer(client, parse_peer_spec("-555"), cache)
+
+        class _BrokenInputClient(FakeTelegramClient):
+            async def get_input_entity(self, entity: Any) -> Any:
+                raise ValueError("missing access hash")
+
+        u1 = _make_user(42, first_name="SemHash")
+        broken_client = _BrokenInputClient(me=me, dialogs=[u1])
+        broken_cache = await warm_entity_cache(broken_client)
+        with pytest.raises(PeerResolutionError, match="acesso MTProto"):
+            await resolve_peer(broken_client, parse_peer_spec("42"), broken_cache)
+
+    async def test_peer_directory_use_cached_false_fetches_live_migration_noforwards_and_left(
+        self,
+    ) -> None:
+        me = _make_user(10, first_name="Eu", is_self=True)
+        basic_before = _make_basic_group(555, "Grupo Antigo")
+        target_before = _make_channel(1888000001, "Destino Ativo", megagroup=True)
+        supergroup_after = _make_channel(
+            1777000001,
+            "Supergrupo Novo",
+            megagroup=True,
+            noforwards=True,
+        )
+        basic_migrated = _make_basic_group(
+            555,
+            "Grupo Antigo",
+            migrated_to=types.InputChannel(channel_id=1777000001, access_hash=17770000010),
+        )
+        target_left = _make_channel(1888000001, "Destino Ativo", megagroup=True, left=True)
+
+        client = FakeTelegramClient(
+            me=me,
+            dialogs=[basic_before, target_before],
+            entities={
+                -555: basic_migrated,
+                _ch_id(1777000001): supergroup_after,
+                _ch_id(1888000001): target_left,
+            },
+        )
+        directory = PeerDirectory(client)
+        await directory.warm()
+        # Prime resolved cache first to ensure use_cached=False truly bypasses both caches.
+        cached_target = await directory.resolve_peer_id(_ch_id(1888000001), use_cached=True)
+        assert cached_target.title == "Destino Ativo"
+        assert directory.has_noforwards(_ch_id(1777000001)) is False
+
+        live_migrated = await directory.resolve_peer_id(-555, use_cached=False)
+        assert live_migrated.peer_id == _ch_id(1777000001)
+        assert live_migrated.title == "Supergrupo Novo"
+        assert directory.has_noforwards(_ch_id(1777000001)) is True
+
+        # Live validation detects left=True and evicts stale cached peer.
+        with pytest.raises(PeerResolutionError, match="não participa"):
+            await directory.resolve_peer_id(
+                _ch_id(1888000001),
+                use_cached=False,
+                refresh_on_miss=False,
+            )
+        assert _ch_id(1888000001) not in directory._resolved_by_id
+
+    async def test_resolve_me_none_and_chat_invite_peek_wrapped_cleanly(self) -> None:
+        class _NullMeClient(FakeTelegramClient):
+            async def get_me(self) -> Any:
+                return None
+
+        me = _make_user(10, first_name="Eu", is_self=True)
+        peek_chat = _make_channel(1999000001, "Canal Peek", megagroup=True)
+        client = _NullMeClient(
+            me=me,
+            invites={"PeekHash": types.ChatInvitePeek(chat=peek_chat, expires=999999)},
+        )
+        cache = EntityWarmCache(entities_by_id={}, users_by_phone={})
+        with pytest.raises(PeerResolutionError, match="Mensagens Salvas"):
+            await resolve_peer(client, parse_peer_spec("me"), cache)
+
+        with pytest.raises(PeerResolutionError, match="Canal Peek"):
+            await resolve_peer(client, parse_peer_spec("https://t.me/+PeekHash"), cache)

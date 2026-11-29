@@ -1261,3 +1261,262 @@ class TestReactionRepost:
             )
             assert dup_after_bot is None
             assert len(client.calls) == 8
+
+    async def test_reaction_skips_repost_when_no_active_profile_or_no_targets(self) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        bot_media = FakeMessage(
+            id=950,
+            raw_text="Vídeo",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=types.MessageMediaEmpty(),
+        )
+        with ShareStore(":memory:") as store:
+            store.set_source_chat(SOURCE_ID, str(SOURCE_ID), "Grupo Origem")
+            client = _ReactionForwardClient({950: bot_media})
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # No active profile -> must not spam repost into control group.
+            assert (
+                await engine.handle_reaction_update(_reaction_update(msg_id=950, emojis=["👍"]))
+                is None
+            )
+            assert client.calls == []
+
+            # Active profile with zero targets -> must not spam repost either.
+            store.create_profile("Vazio")
+            assert (
+                await engine.handle_reaction_update(_reaction_update(msg_id=950, emojis=["🔥"]))
+                is None
+            )
+            assert client.calls == []
+
+    async def test_source_failure_service_messages_and_injected_clock_for_pending(self) -> None:
+        with _seed_store(ProfileOptions(forward_delay_seconds=0.0)) as store:
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(missing_ids={SOURCE_ID}),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
+
+            # Service message is skipped before forwarding.
+            svc = FakeMessage(id=1, action=types.MessageActionPinMessage())
+            r_svc = await engine.handle_messages(SOURCE_ID, (svc,))
+            assert r_svc.skipped_reason == "service_message"
+
+            # Source resolution failure does not increment bogus 0/0 stats.
+            r_fail = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=2, raw_text="Oi"),))
+            assert r_fail.skipped_reason == "source_resolution_failed"
+            assert engine.stats.batches_forwarded == 0
+            assert engine.stats.last_summary is None
+
+        with _seed_store(
+            ProfileOptions(confirm_before_forward=True, forward_delay_seconds=0.0)
+        ) as store:
+            engine2 = ForwardingEngine(
+                client=FakeForwardClient(),
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+                clock=lambda: 1234.5,
+            )
+            r_pend = await engine2.handle_messages(
+                SOURCE_ID, (FakeMessage(id=3, raw_text="Draft"),)
+            )
+            assert r_pend.pending_token == 1
+            pending = engine2.get_pending(1)
+            assert pending is not None
+            assert pending.created_at == 1234.5
+
+    async def test_reaction_baseline_stays_synced_across_pause_resume_and_cleared_edit(
+        self,
+    ) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        bot_msg = FakeMessage(
+            id=960,
+            raw_text="Vídeo",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=types.MessageMediaEmpty(),
+        )
+        opts = ProfileOptions(ignore_links=True, ignore_bots=True, forward_delay_seconds=0.0)
+        with _seed_store(opts) as store:
+            client = _ReactionForwardClient({960: bot_msg})
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # 1. React 👍 while active -> reposts.
+            first = await engine.handle_reaction_update(
+                _reaction_update(msg_id=960, emojis=["👍"])
+            )
+            assert first is not None and first.succeeded_count == 3
+            assert engine.stats.last_summary == "3/3 entregue(s)"
+            calls_after_first = len(client.calls)
+
+            # 2. Pause, remove 👍 while paused, resume, re-add 👍 -> must repost!
+            store.set_paused(True)
+            assert (
+                await engine.handle_reaction_update(
+                    _reaction_update(msg_id=960, emojis=[], chosen=set(), my_emojis=set())
+                )
+                is None
+            )
+            store.set_paused(False)
+            second = await engine.handle_reaction_update(
+                _reaction_update(msg_id=960, emojis=["👍"])
+            )
+            assert second is not None and second.succeeded_count == 3
+            assert len(client.calls) > calls_after_first
+            calls_after_second = len(client.calls)
+
+            # 3. Pause, owner adds 🔥 while paused (ignored, baseline updated), resume,
+            #    then ANOTHER user reacts ❤️ -> must NOT spontaneously repost!
+            store.set_paused(True)
+            assert (
+                await engine.handle_reaction_update(
+                    _reaction_update(
+                        msg_id=960,
+                        emojis=["👍", "🔥"],
+                        chosen={"👍", "🔥"},
+                        my_emojis={"👍", "🔥"},
+                    )
+                )
+                is None
+            )
+            store.set_paused(False)
+            spurious = await engine.handle_reaction_update(
+                _reaction_update(
+                    msg_id=960,
+                    emojis=["👍", "🔥", "❤️"],
+                    chosen={"👍", "🔥"},
+                    my_emojis={"👍", "🔥"},
+                )
+            )
+            assert spurious is None
+            assert len(client.calls) == calls_after_second
+
+            # 4. MessageEdited with reactions=None clears baseline so 👍 triggers again.
+            @dataclass
+            class _EditEvent:
+                chat_id: int
+                message: Any
+
+            cleared_msg = FakeMessage(
+                id=960,
+                raw_text="Vídeo",
+                sender_id=55555,
+                sender=downloader_bot,
+                reactions=None,
+            )
+            assert (
+                await engine.handle_edited_message_reactions(
+                    _EditEvent(chat_id=SOURCE_ID, message=cleared_msg)
+                )
+                is None
+            )
+            third = await engine.handle_reaction_update(
+                _reaction_update(msg_id=960, emojis=["👍"])
+            )
+            assert third is not None and third.succeeded_count == 3
+
+    async def test_migrated_target_loop_guard_partial_album_delete_and_confirm_failure(
+        self,
+    ) -> None:
+        legacy_target_id = -77777
+
+        class _LoopPeerDir(FakePeerDir):
+            async def resolve_peer_id(
+                self,
+                peer_id: int,
+                *,
+                use_cached: bool = True,
+                refresh_on_miss: bool = True,
+            ) -> ResolvedPeer:
+                if peer_id == legacy_target_id:
+                    return self._peers[SOURCE_ID]
+                return await super().resolve_peer_id(
+                    peer_id,
+                    use_cached=use_cached,
+                    refresh_on_miss=refresh_on_miss,
+                )
+
+        with ShareStore(":memory:") as store:
+            store.set_source_chat(SOURCE_ID, str(SOURCE_ID), "Grupo Origem")
+            profile = store.create_profile("LoopCheck", ProfileOptions(forward_delay_seconds=0.0))
+            store.add_target(
+                profile.id,
+                peer_id=legacy_target_id,
+                raw_spec=str(legacy_target_id),
+                title="Migrado Para Origem",
+                kind="Grupo",
+                is_public=False,
+            )
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=_LoopPeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
+            res = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=50, raw_text="Oi"),))
+            assert res.deliveries == ()
+            assert client.calls == []
+
+        class _PartialAlbumClient(FakeForwardClient):
+            async def get_messages(self, entity: Any, *, ids: list[int]) -> list[Any]:
+                return [FakeMessage(id=10, raw_text="A"), None, FakeMessage(id=12, raw_text="C")]
+
+        with _seed_store(
+            ProfileOptions(confirm_before_forward=True, forward_delay_seconds=0.0)
+        ) as store:
+            album_client = _PartialAlbumClient()
+            engine_ok = ForwardingEngine(
+                client=album_client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
+            queued = await engine_ok.handle_messages(
+                SOURCE_ID,
+                (
+                    FakeMessage(id=10, raw_text="A"),
+                    FakeMessage(id=11, raw_text="B"),
+                    FakeMessage(id=12, raw_text="C"),
+                ),
+            )
+            assert queued.pending_token == 1
+            _, _, confirmed = await engine_ok.confirm_pending(1)
+            assert confirmed is not None
+            assert confirmed.message_ids == (10, 12)
+            assert all(call["messages"] == [10, 12] for call in album_client.calls)
+
+            async def _failing_prompt(_: Any) -> None:
+                raise RuntimeError("bot sem permissão")
+
+            engine_fail = ForwardingEngine(
+                client=FakeForwardClient(),
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                on_confirmation_requested=_failing_prompt,
+                sleep=_noop_sleep,
+            )
+            failed_prompt = await engine_fail.handle_messages(
+                SOURCE_ID, (FakeMessage(id=20, raw_text="X"),)
+            )
+            assert failed_prompt.skipped_reason == "confirmation_request_failed"
+            assert engine_fail.pending_count == 0

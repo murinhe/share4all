@@ -153,3 +153,79 @@ def test_cli_returns_exit_code_2_on_missing_config(
 
     assert main(["check", "--env", str(empty_env)]) == 2
     assert main(["list-chats", "--env", str(empty_env), "--limit", "0"]) == 2
+
+
+def test_format_profiles_overview_shows_inativo_when_no_active_profile() -> None:
+    with ShareStore(":memory:") as store:
+        overview = format_profiles_overview(store.snapshot())
+    assert "Perfil ativo: nenhum (Inativo)" in overview
+
+
+def test_cli_profile_remove_commas_and_config_requires_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "share4all.db"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"DATABASE_PATH={db_file}\n", encoding="utf-8")
+    monkeypatch.delenv("DATABASE_PATH", raising=False)
+
+    with ShareStore(db_file) as store:
+        profile = store.create_profile("Tech")
+        store.add_target(
+            profile.id,
+            peer_id=101,
+            raw_spec="101",
+            title="A",
+            kind="Perfil",
+            is_public=False,
+        )
+        store.add_target(
+            profile.id,
+            peer_id=102,
+            raw_spec="102",
+            title="B",
+            kind="Perfil",
+            is_public=False,
+        )
+
+    assert main(["profile", "config", "Tech", "--env", str(env_file)]) == 2
+    assert main(["profile", "remove", "Tech", ",", "--env", str(env_file)]) == 2
+    assert main(["profile", "remove", "Tech", "101,102", "--env", str(env_file)]) == 0
+
+    with ShareStore(db_file) as store:
+        reloaded = store.get_profile_by_name("Tech")
+        assert reloaded is not None and reloaded.targets == ()
+
+
+def test_cli_profile_remove_deduplicates_and_profile_add_parses_before_connect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_file = tmp_path / "share4all.db"
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"DATABASE_PATH={db_file}\n", encoding="utf-8")
+    for key in ("DATABASE_PATH", "TELEGRAM_API_ID", "TELEGRAM_API_HASH"):
+        monkeypatch.delenv(key, raising=False)
+
+    with ShareStore(db_file) as store:
+        profile = store.create_profile("Tech")
+        store.add_target(
+            profile.id,
+            peer_id=101,
+            raw_spec="101",
+            title="A",
+            kind="Perfil",
+            is_public=False,
+        )
+
+    assert main(["profile", "remove", "Tech", "101", "101", "--env", str(env_file)]) == 0
+    out = capsys.readouterr().out
+    assert out.count("Removido de 'Tech'") == 1
+    assert "Não encontrado" not in out
+
+    # Invalid peer syntax fails immediately before even checking Telegram credentials.
+    assert main(["profile", "add", "Tech", "0", "--env", str(env_file)]) == 2
+    err = capsys.readouterr().err
+    assert "ID de chat não pode ser 0" in err

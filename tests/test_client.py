@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from telethon import errors
 from telethon.crypto import AuthKey
 from telethon.sessions import SQLiteSession, StringSession
 
@@ -12,6 +13,7 @@ from share4all.client import (
     AuthenticationError,
     build_bot_client,
     build_telegram_client,
+    ensure_bot_authorized,
     export_session_string,
 )
 from share4all.config import ConfigError, TelegramCredentials, TelethonSessionConfig
@@ -115,3 +117,17 @@ def test_export_session_string_raises_when_unauthenticated() -> None:
 
     with pytest.raises(AuthenticationError, match="auth_key"):
         export_session_string(DummyClient())
+
+
+async def test_ensure_bot_authorized_wraps_invalid_token_as_authentication_error() -> None:
+    class _BadTokenBot:
+        async def start(self, *, bot_token: str) -> None:
+            raise errors.AccessTokenInvalidError(request=None)
+
+    creds = TelegramCredentials(
+        api_id=12345,
+        api_hash="0123456789abcdef0123456789abcdef",
+        bot_token="123456789:AAExampleBotTokenForUnitTests_12345",
+    )
+    with pytest.raises(AuthenticationError, match="TELEGRAM_BOT_TOKEN"):
+        await ensure_bot_authorized(_BadTokenBot(), creds)
