@@ -12,13 +12,14 @@ from typing import Any
 
 from telethon import errors, events
 
-from share4all.links import any_message_has_link
+from share4all.links import ContentPolicyDecision, evaluate_content_policy
 from share4all.peers import PeerDirectory, PeerKind, PeerResolutionError, ResolvedPeer
 from share4all.storage import ProfileOptions, ProfileRecord, ShareStore, TargetRecord
 
 logger = logging.getLogger(__name__)
 
 SleepFn = Callable[[float], Awaitable[None]]
+ClockFn = Callable[[], float]
 BatchCallback = Callable[[ProfileRecord, "ForwardBatchResult"], Awaitable[None]]
 ConfirmationCallback = Callable[["PendingConfirmation"], Awaitable[None]]
 
@@ -47,6 +48,7 @@ class PendingConfirmation:
     profile_name: str
     target_count: int
     created_at: float
+    drop_media_captions: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +166,7 @@ class ForwardingEngine:
         on_batch_completed: BatchCallback | None = None,
         on_confirmation_requested: ConfirmationCallback | None = None,
         sleep: SleepFn = asyncio.sleep,
+        clock: ClockFn = time.monotonic,
         dedup_cache_size: int = _DEFAULT_DEDUP_CACHE_SIZE,
         max_pending_confirmations: int = _DEFAULT_MAX_PENDING,
     ) -> None:
@@ -174,11 +177,13 @@ class ForwardingEngine:
         self._on_batch_completed = on_batch_completed
         self._on_confirmation_requested = on_confirmation_requested
         self._sleep = sleep
+        self._clock = clock
         self._seen = _BoundedSeenMessages(max_size=dedup_cache_size)
         self._max_pending = max(1, max_pending_confirmations)
         self._pending: OrderedDict[int, PendingConfirmation] = OrderedDict()
         self._next_pending_token = 1
         self._dispatch_lock = asyncio.Lock()
+        self._last_send_at: float | None = None
         self._stats = ForwardStats()
 
     @property
@@ -206,6 +211,7 @@ class ForwardingEngine:
         source_chat_id: int,
         message_ids: Sequence[int],
         profile: ProfileRecord,
+        drop_media_captions: bool = False,
     ) -> PendingConfirmation:
         token = self._next_pending_token
         self._next_pending_token += 1
@@ -217,11 +223,44 @@ class ForwardingEngine:
             profile_name=profile.name,
             target_count=len(profile.targets),
             created_at=time.monotonic(),
+            drop_media_captions=drop_media_captions,
         )
         self._pending[token] = pending
         while len(self._pending) > self._max_pending:
             self._pending.popitem(last=False)
         return pending
+
+    async def _reevaluate_pending_policy(
+        self,
+        source_peer: ResolvedPeer,
+        pending: PendingConfirmation,
+        profile: ProfileRecord,
+    ) -> ContentPolicyDecision:
+        """Re-fetch edited messages before confirming so edits respect current content rules."""
+        get_messages = getattr(self._client, "get_messages", None)
+        if not callable(get_messages):
+            return ContentPolicyDecision(
+                allow=True,
+                drop_media_captions=pending.drop_media_captions,
+            )
+        try:
+            fetched = await get_messages(source_peer.input_peer, ids=list(pending.message_ids))
+        except errors.RPCError as err:
+            logger.debug("Não foi possível reler mensagem antes de confirmar: %s", err)
+            return ContentPolicyDecision(
+                allow=True,
+                drop_media_captions=pending.drop_media_captions,
+            )
+
+        items = [fetched] if not isinstance(fetched, list) else fetched
+        live_messages = [msg for msg in items if msg is not None]
+        if not live_messages:
+            return ContentPolicyDecision(allow=False, skip_reason="message_deleted")
+        return evaluate_content_policy(
+            live_messages,
+            only_links=profile.options.only_links,
+            only_media=profile.options.only_media,
+        )
 
     async def forward_claimed(
         self,
@@ -244,11 +283,35 @@ class ForwardingEngine:
                 skipped_reason="no_targets",
             )
 
+        try:
+            source_peer = await self._peers.resolve_peer_id(pending.source_chat_id)
+        except PeerResolutionError as err:
+            logger.error(
+                "Não foi possível resolver grupo remetente %s: %s", pending.source_chat_id, err
+            )
+            return profile, ForwardBatchResult(
+                source_chat_id=pending.source_chat_id,
+                message_ids=pending.message_ids,
+                profile_name=profile.name,
+                skipped_reason="source_resolution_failed",
+            )
+
+        decision = await self._reevaluate_pending_policy(source_peer, pending, profile)
+        if not decision.allow:
+            return profile, ForwardBatchResult(
+                source_chat_id=pending.source_chat_id,
+                message_ids=pending.message_ids,
+                profile_name=profile.name,
+                skipped_reason=decision.skip_reason,
+            )
+
         async with self._dispatch_lock:
             result = await self._execute_forward_batch(
                 source_peer_id=pending.source_chat_id,
                 profile=profile,
                 message_ids=pending.message_ids,
+                drop_media_captions=decision.drop_media_captions,
+                resolved_source=source_peer,
             )
 
         self._record_stats(profile, result)
@@ -296,23 +359,25 @@ class ForwardingEngine:
         self._client.add_event_handler(_on_new_message, events.NewMessage())
         self._client.add_event_handler(_on_album, events.Album())
 
-    async def _check_profile_filters(
+    async def _evaluate_profile_policy(
         self,
         profile: ProfileRecord,
         valid_messages: Sequence[Any],
-    ) -> str | None:
+    ) -> ContentPolicyDecision:
         options = profile.options
         if options.ignore_bots:
             for msg in valid_messages:
                 if await _is_bot_sender(msg, self._peers):
-                    return "bot_sender"
+                    return ContentPolicyDecision(allow=False, skip_reason="bot_sender")
         if options.only_own_messages and not all(
             bool(getattr(msg, "out", False)) for msg in valid_messages
         ):
-            return "not_own_message"
-        if options.only_links and not any_message_has_link(valid_messages):
-            return "no_link"
-        return None
+            return ContentPolicyDecision(allow=False, skip_reason="not_own_message")
+        return evaluate_content_policy(
+            valid_messages,
+            only_links=options.only_links,
+            only_media=options.only_media,
+        )
 
     async def handle_messages(
         self,
@@ -351,13 +416,13 @@ class ForwardingEngine:
                 skipped_reason="no_targets",
             )
 
-        skip_reason = await self._check_profile_filters(active_profile, valid_messages)
-        if skip_reason is not None:
+        decision = await self._evaluate_profile_policy(active_profile, valid_messages)
+        if not decision.allow:
             return ForwardBatchResult(
                 chat_id,
                 raw_ids,
                 profile_name=active_profile.name,
-                skipped_reason=skip_reason,
+                skipped_reason=decision.skip_reason,
             )
 
         if active_profile.options.confirm_before_forward:
@@ -374,6 +439,7 @@ class ForwardingEngine:
                     source_chat_id=source_record.peer_id,
                     message_ids=unseen_ids,
                     profile=active_profile,
+                    drop_media_captions=decision.drop_media_captions,
                 )
 
             if self._on_confirmation_requested is not None:
@@ -403,6 +469,7 @@ class ForwardingEngine:
                 source_peer_id=source_record.peer_id,
                 profile=active_profile,
                 message_ids=unseen_ids,
+                drop_media_captions=decision.drop_media_captions,
             )
 
         self._record_stats(active_profile, result)
@@ -435,23 +502,31 @@ class ForwardingEngine:
         source_peer_id: int,
         profile: ProfileRecord,
         message_ids: Sequence[int],
+        drop_media_captions: bool = False,
+        resolved_source: ResolvedPeer | None = None,
     ) -> ForwardBatchResult:
-        try:
-            source_peer = await self._peers.resolve_peer_id(source_peer_id)
-        except PeerResolutionError as err:
-            logger.error("Não foi possível resolver grupo remetente %s: %s", source_peer_id, err)
-            return ForwardBatchResult(
-                source_chat_id=source_peer_id,
-                message_ids=tuple(message_ids),
-                profile_name=profile.name,
-                skipped_reason="source_resolution_failed",
-            )
+        if resolved_source is not None:
+            source_peer = resolved_source
+        else:
+            try:
+                source_peer = await self._peers.resolve_peer_id(source_peer_id)
+            except PeerResolutionError as err:
+                logger.error(
+                    "Não foi possível resolver grupo remetente %s: %s", source_peer_id, err
+                )
+                return ForwardBatchResult(
+                    source_chat_id=source_peer_id,
+                    message_ids=tuple(message_ids),
+                    profile_name=profile.name,
+                    skipped_reason="source_resolution_failed",
+                )
 
         deliveries = await self._dispatch_to_targets(
             source=source_peer,
             target_records=profile.targets,
             options=profile.options,
             message_ids=message_ids,
+            drop_media_captions=drop_media_captions,
         )
         return ForwardBatchResult(
             source_chat_id=source_peer.peer_id,
@@ -460,6 +535,15 @@ class ForwardingEngine:
             deliveries=tuple(deliveries),
         )
 
+    async def _wait_for_pacing(self, delay_seconds: float) -> None:
+        """Enforce minimum monotonic interval between consecutive forwards (targets and posts)."""
+        if delay_seconds <= 0 or self._last_send_at is None:
+            return
+        elapsed = self._clock() - self._last_send_at
+        remaining = delay_seconds - elapsed
+        if remaining > 0:
+            await self._sleep(remaining)
+
     async def _dispatch_to_targets(
         self,
         *,
@@ -467,11 +551,11 @@ class ForwardingEngine:
         target_records: Sequence[TargetRecord],
         options: ProfileOptions,
         message_ids: Sequence[int],
+        drop_media_captions: bool = False,
     ) -> list[TargetDeliveryResult]:
         # Filter out self-loop targets as defense in depth.
         safe_records = [rec for rec in target_records if rec.peer_id != source.peer_id]
         deliveries: list[TargetDeliveryResult] = []
-        total = len(safe_records)
 
         for idx, record in enumerate(safe_records):
             try:
@@ -482,12 +566,15 @@ class ForwardingEngine:
                 deliveries.append(TargetDeliveryResult(target=fallback, ok=False, error=str(err)))
                 continue
 
+            await self._wait_for_pacing(options.forward_delay_seconds)
             outcome, abort_batch = await self._forward_single_target(
                 source=source,
                 target=target_peer,
                 options=options,
                 message_ids=message_ids,
+                drop_media_captions=drop_media_captions,
             )
+            self._last_send_at = self._clock()
             deliveries.append(outcome)
 
             if abort_batch:
@@ -501,10 +588,34 @@ class ForwardingEngine:
                     )
                 break
 
-            if idx < total - 1 and options.forward_delay_seconds > 0:
-                await self._sleep(options.forward_delay_seconds)
-
         return deliveries
+
+    async def _call_forward_rpc(
+        self,
+        *,
+        source: ResolvedPeer,
+        target: ResolvedPeer,
+        options: ProfileOptions,
+        payload: int | list[int],
+        drop_media_captions: bool,
+    ) -> None:
+        # Telegram MTProto requires `drop_author=True` whenever `drop_media_captions=True`.
+        effective_drop_author = options.drop_author or drop_media_captions
+        if drop_media_captions:
+            await self._client.forward_messages(
+                entity=target.input_peer,
+                messages=payload,
+                from_peer=source.input_peer,
+                drop_author=effective_drop_author,
+                drop_media_captions=True,
+            )
+        else:
+            await self._client.forward_messages(
+                entity=target.input_peer,
+                messages=payload,
+                from_peer=source.input_peer,
+                drop_author=effective_drop_author,
+            )
 
     async def _retry_after_flood_wait(
         self,
@@ -513,6 +624,8 @@ class ForwardingEngine:
         options: ProfileOptions,
         payload: int | list[int],
         wait_seconds: int,
+        *,
+        drop_media_captions: bool = False,
     ) -> TargetDeliveryResult:
         if wait_seconds > options.max_flood_wait_seconds:
             reason = (
@@ -531,11 +644,12 @@ class ForwardingEngine:
         )
         await self._sleep(float(sleep_for))
         try:
-            await self._client.forward_messages(
-                entity=target.input_peer,
-                messages=payload,
-                from_peer=source.input_peer,
-                drop_author=options.drop_author,
+            await self._call_forward_rpc(
+                source=source,
+                target=target,
+                options=options,
+                payload=payload,
+                drop_media_captions=drop_media_captions,
             )
             return TargetDeliveryResult(target=target, ok=True, retried_after_flood_wait=True)
         except errors.RPCError as retry_err:
@@ -555,6 +669,7 @@ class ForwardingEngine:
         target: ResolvedPeer,
         options: ProfileOptions,
         message_ids: Sequence[int],
+        drop_media_captions: bool = False,
     ) -> tuple[TargetDeliveryResult, bool]:
         """Forward to one target. Returns `(result, abort_remaining_targets)`."""
         payload: int | list[int] = (
@@ -562,19 +677,25 @@ class ForwardingEngine:
         )
 
         try:
-            await self._client.forward_messages(
-                entity=target.input_peer,
-                messages=payload,
-                from_peer=source.input_peer,
-                drop_author=options.drop_author,
+            await self._call_forward_rpc(
+                source=source,
+                target=target,
+                options=options,
+                payload=payload,
+                drop_media_captions=drop_media_captions,
             )
             logger.debug("Encaminhado para %s.", target.display_summary())
             return TargetDeliveryResult(target=target, ok=True), False
 
-        except errors.FloodWaitError as err:
+        except (errors.FloodWaitError, errors.SlowModeWaitError) as err:
             wait_seconds = int(getattr(err, "seconds", 0))
             result = await self._retry_after_flood_wait(
-                source, target, options, payload, wait_seconds
+                source,
+                target,
+                options,
+                payload,
+                wait_seconds,
+                drop_media_captions=drop_media_captions,
             )
             return result, False
 
