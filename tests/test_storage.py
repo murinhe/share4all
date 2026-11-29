@@ -29,6 +29,8 @@ class TestProfileValidationAndOptions:
             validate_profile_name(name)
 
     def test_profile_options_bounds_enforced(self) -> None:
+        with pytest.raises(StorageError, match="mutuamente exclusivos"):
+            ProfileOptions(only_links=True, only_media=True)
         with pytest.raises(StorageError):
             ProfileOptions(forward_delay_seconds=-0.1)
         with pytest.raises(StorageError):
@@ -234,13 +236,24 @@ class TestShareStore:
         with ShareStore(db_path) as store:
             profile = store.get_profile_by_name("Legado")
             assert profile is not None
+            assert profile.options.only_links is True
+            assert profile.options.only_media is False
             assert profile.options.ignore_bots is False
             assert profile.options.confirm_before_forward is False
 
+            # Enabling only_media automatically disables only_links.
             updated = store.update_profile_options(
                 profile.id,
+                only_media=True,
                 ignore_bots=True,
                 confirm_before_forward=True,
             )
+            assert updated.options.only_media is True
+            assert updated.options.only_links is False
             assert updated.options.ignore_bots is True
             assert updated.options.confirm_before_forward is True
+
+            # Re-enabling only_links automatically disables only_media.
+            flipped_back = store.update_profile_options(profile.id, only_links=True)
+            assert flipped_back.options.only_links is True
+            assert flipped_back.options.only_media is False

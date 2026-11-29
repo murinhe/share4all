@@ -392,9 +392,15 @@ class TestBotPanelWorkflows:
                 messages: int | list[int],
                 from_peer: Any,
                 drop_author: bool,
+                drop_media_captions: bool = False,
             ) -> list[Any]:
                 self.forwarded.append(
-                    {"entity": entity, "messages": messages, "drop_author": drop_author}
+                    {
+                        "entity": entity,
+                        "messages": messages,
+                        "drop_author": drop_author,
+                        "drop_media_captions": drop_media_captions,
+                    }
                 )
                 return []
 
@@ -495,3 +501,13 @@ class TestBotPanelWorkflows:
             assert cb_cancel.deleted is True
             assert len(user_client.forwarded) == 1
             assert cb_cancel.answers[-1] == ("Envio cancelado", False)
+
+            # Toggling only_media button automatically disables only_links.
+            cb_om = FakeCallbackEvent(
+                CONTROL_GROUP_ID, OWNER_ID, f"tg:{profile.id}:om".encode(), [], []
+            )
+            await panel._on_callback(cb_om)
+            after_om = store.get_profile_by_id(profile.id)
+            assert after_om is not None
+            assert after_om.options.only_media is True
+            assert after_om.options.only_links is False

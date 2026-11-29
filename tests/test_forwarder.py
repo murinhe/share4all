@@ -49,7 +49,10 @@ class FakeAlbumEvent:
 class FakeForwardClient:
     """In-memory Telethon client double tracking forwarded messages and event handlers."""
 
-    def __init__(self, target_behaviors: dict[int, list[Exception | None]] | None = None) -> None:
+    def __init__(
+        self,
+        target_behaviors: dict[int, list[Exception | None]] | None = None,
+    ) -> None:
         self._behaviors: dict[int, list[Exception | None]] = {
             peer_id: list(seq) for peer_id, seq in (target_behaviors or {}).items()
         }
@@ -66,6 +69,7 @@ class FakeForwardClient:
         messages: int | list[int],
         from_peer: Any,
         drop_author: bool,
+        drop_media_captions: bool = False,
     ) -> list[Any]:
         target_id = self._extract_peer_id(entity)
         self.calls.append(
@@ -75,6 +79,7 @@ class FakeForwardClient:
                 "messages": messages,
                 "from_peer": from_peer,
                 "drop_author": drop_author,
+                "drop_media_captions": drop_media_captions,
             }
         )
         queue = self._behaviors.get(target_id)
@@ -173,9 +178,11 @@ class TestForwardingEngine:
             client = FakeForwardClient()
             sleeps: list[float] = []
             notified: list[tuple[ProfileRecord, ForwardBatchResult]] = []
+            now = [100.0]
 
             async def fake_sleep(seconds: float) -> None:
                 sleeps.append(seconds)
+                now[0] += seconds
 
             async def on_done(profile: ProfileRecord, res: ForwardBatchResult) -> None:
                 notified.append((profile, res))
@@ -187,6 +194,7 @@ class TestForwardingEngine:
                 ignored_sender_ids=frozenset({BOT_USER_ID}),
                 on_batch_completed=on_done,
                 sleep=fake_sleep,
+                clock=lambda: now[0],
             )
 
             msg = FakeMessage(id=50, raw_text="Olha isso: https://example.com/post")
@@ -519,3 +527,259 @@ class TestForwardingEngine:
             assert cancelled is not None and cancelled.message_ids == (302,)
             assert engine.cancel_pending(2) is None
             assert len(client.calls) == 3
+
+    async def test_pacing_applies_across_consecutive_confirmed_and_single_target_posts(
+        self,
+    ) -> None:
+        with ShareStore(":memory:") as store:
+            store.set_source_chat(SOURCE_ID, str(SOURCE_ID), "Origem")
+            profile = store.create_profile(
+                "ComDelay",
+                options=ProfileOptions(
+                    only_links=True,
+                    confirm_before_forward=True,
+                    forward_delay_seconds=5.0,
+                ),
+            )
+            # Even with a single target, consecutive posts must respect the delay.
+            store.add_target(
+                profile.id,
+                peer_id=2001,
+                raw_spec="2001",
+                title="Perfil Privado",
+                kind="Perfil",
+                is_public=False,
+            )
+
+            client = FakeForwardClient()
+            sleeps: list[float] = []
+            now = [10.0]
+
+            async def fake_sleep(seconds: float) -> None:
+                sleeps.append(seconds)
+                now[0] += seconds
+
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=fake_sleep,
+                clock=lambda: now[0],
+            )
+
+            r1 = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=401, raw_text="https://example.com/1"),)
+            )
+            r2 = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=402, raw_text="https://example.com/2"),)
+            )
+            r3 = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=403, raw_text="https://example.com/3"),)
+            )
+            assert r1.pending_token == 1 and r2.pending_token == 2 and r3.pending_token == 3
+
+            # Confirm post 1 -> sends immediately at t=10.0.
+            await engine.confirm_pending(1)
+            assert sleeps == []
+
+            # Confirm post 2 after 1.5s (t=11.5) -> must sleep remaining 3.5s before sending!
+            now[0] += 1.5
+            await engine.confirm_pending(2)
+            assert sleeps == [3.5]
+
+            # Confirm post 3 after 20s idle (t=35.0) -> no extra sleep needed.
+            now[0] += 20.0
+            await engine.confirm_pending(3)
+            assert sleeps == [3.5]
+            assert len(client.calls) == 3
+
+    async def test_slow_mode_wait_error_is_retried_within_limit(self) -> None:
+        slow_mode = errors.SlowModeWaitError(request=None, capture=3)
+        client = FakeForwardClient(target_behaviors={-1004000000003: [slow_mode, None]})
+        sleeps: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        with _seed_store(
+            ProfileOptions(forward_delay_seconds=0.0, max_flood_wait_seconds=60)
+        ) as store:
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=fake_sleep,
+            )
+            res = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=505, raw_text="https://example.com/slow"),)
+            )
+            assert sleeps == [4.0]
+            assert res.succeeded_count == 3
+            assert res.deliveries[2].retried_after_flood_wait is True
+
+    async def test_vt_tiktok_and_youtube_si_block_text_and_strip_media_captions(self) -> None:
+        # Even when profile has drop_author=False, stripping media caption forces drop_author=True.
+        opts = ProfileOptions(only_links=False, drop_author=False, forward_delay_seconds=0.0)
+        with _seed_store(opts) as store:
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
+
+            # Plain text starting with vt.tiktok.com -> never processed.
+            r_tt_txt = await engine.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=601, raw_text="vt.tiktok.com/ZSN12345/"),),
+            )
+            assert r_tt_txt.skipped_reason == "blocked_vt_tiktok"
+
+            # Plain text containing YouTube ?si= -> never processed.
+            r_yt_txt = await engine.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=602, raw_text="Olha https://youtu.be/abc?si=track123"),),
+            )
+            assert r_yt_txt.skipped_reason == "blocked_youtube_si"
+            assert client.calls == []
+
+            # Media with vt.tiktok.com caption -> forwarded with caption stripped!
+            r_tt_media = await engine.handle_messages(
+                SOURCE_ID,
+                (
+                    FakeMessage(
+                        id=603,
+                        raw_text="Vídeo https://vt.tiktok.com/ZSN12345/",
+                        media=types.MessageMediaDocument(),
+                    ),
+                ),
+            )
+            assert r_tt_media.succeeded_count == 3
+            assert all(c["drop_media_captions"] is True for c in client.calls)
+            assert all(c["drop_author"] is True for c in client.calls)
+
+            # Media with YouTube ?si= caption -> forwarded with caption stripped!
+            client.calls.clear()
+            r_yt_media = await engine.handle_messages(
+                SOURCE_ID,
+                (
+                    FakeMessage(
+                        id=604,
+                        raw_text="Clipe https://www.youtube.com/watch?v=abc&si=xyz",
+                        media=types.MessageMediaPhoto(),
+                    ),
+                ),
+            )
+            assert r_yt_media.succeeded_count == 3
+            assert all(c["drop_media_captions"] is True for c in client.calls)
+            assert all(c["drop_author"] is True for c in client.calls)
+
+            # Normal media without blocked links keeps caption and profile's drop_author=False.
+            client.calls.clear()
+            r_normal_media = await engine.handle_messages(
+                SOURCE_ID,
+                (
+                    FakeMessage(
+                        id=605,
+                        raw_text="Clipe limpo https://youtu.be/abc",
+                        media=types.MessageMediaPhoto(),
+                    ),
+                ),
+            )
+            assert r_normal_media.succeeded_count == 3
+            assert all(c["drop_media_captions"] is False for c in client.calls)
+            assert all(c["drop_author"] is False for c in client.calls)
+
+    async def test_only_media_mode_ignores_all_links_and_forwards_only_clean_media(self) -> None:
+        opts = ProfileOptions(only_links=False, only_media=True, forward_delay_seconds=0.0)
+        with _seed_store(opts) as store:
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
+
+            r_text = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=701, raw_text="Oi sem mídia"),)
+            )
+            assert r_text.skipped_reason == "media_only"
+
+            r_media_link = await engine.handle_messages(
+                SOURCE_ID,
+                (
+                    FakeMessage(
+                        id=702,
+                        raw_text="foto com https://example.com no meio",
+                        media=types.MessageMediaPhoto(),
+                    ),
+                ),
+            )
+            assert r_media_link.skipped_reason == "link_blocked_media_only"
+            assert client.calls == []
+
+            r_clean_media = await engine.handle_messages(
+                SOURCE_ID,
+                (
+                    FakeMessage(
+                        id=703,
+                        raw_text="Foto limpa sem link",
+                        media=types.MessageMediaPhoto(),
+                    ),
+                ),
+            )
+            assert r_clean_media.succeeded_count == 3
+            assert all(c["drop_media_captions"] is False for c in client.calls)
+
+    async def test_confirm_reevaluates_edited_message_before_forwarding(self) -> None:
+        class _LiveForwardClient(FakeForwardClient):
+            def __init__(self, live_messages: dict[int, Any]) -> None:
+                super().__init__()
+                self._live_messages = live_messages
+
+            async def get_messages(self, entity: Any, *, ids: list[int]) -> list[Any]:
+                return [self._live_messages.get(msg_id) for msg_id in ids]
+
+        opts = ProfileOptions(
+            only_links=False,
+            drop_author=False,
+            confirm_before_forward=True,
+            forward_delay_seconds=0.0,
+        )
+        with _seed_store(opts) as store:
+            live: dict[int, Any] = {
+                801: FakeMessage(
+                    id=801,
+                    raw_text="Descrição editada sem link!",
+                    media=types.MessageMediaPhoto(),
+                )
+            }
+            client = _LiveForwardClient(live_messages=live)
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                sleep=_noop_sleep,
+            )
+
+            # Originally sent with vt.tiktok.com caption -> pending has drop_media_captions=True.
+            r1 = await engine.handle_messages(
+                SOURCE_ID,
+                (
+                    FakeMessage(
+                        id=801,
+                        raw_text="https://vt.tiktok.com/abc",
+                        media=types.MessageMediaPhoto(),
+                    ),
+                ),
+            )
+            assert r1.pending_token == 1
+            pending = engine.get_pending(1)
+            assert pending is not None and pending.drop_media_captions is True
+
+            # User edited caption to remove vt.tiktok.com before confirming -> caption preserved!
+            _, _, fwd = await engine.confirm_pending(1)
+            assert fwd is not None and fwd.succeeded_count == 3
+            assert all(c["drop_media_captions"] is False for c in client.calls)

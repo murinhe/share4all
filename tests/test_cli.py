@@ -114,6 +114,8 @@ def test_offline_profile_cli_commands_persist_in_sqlite(
                 "Tech",
                 "--only-links",
                 "false",
+                "--only-media",
+                "true",
                 "--drop-author",
                 "false",
                 "--ignore-bots",
@@ -136,6 +138,7 @@ def test_offline_profile_cli_commands_persist_in_sqlite(
         assert [p.name for p in snap.profiles] == ["Tech"]
         assert snap.active_profile is not None
         assert snap.active_profile.options.only_links is False
+        assert snap.active_profile.options.only_media is True
         assert snap.active_profile.options.drop_author is False
         assert snap.active_profile.options.ignore_bots is True
         assert snap.active_profile.options.confirm_before_forward is True
