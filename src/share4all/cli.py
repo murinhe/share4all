@@ -144,6 +144,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--only-links", type=str, default=None, help="true/false")
     p_cfg.add_argument("--drop-author", type=str, default=None, help="true/false")
     p_cfg.add_argument("--only-own", type=str, default=None, help="true/false")
+    p_cfg.add_argument("--ignore-bots", type=str, default=None, help="true/false")
+    p_cfg.add_argument("--confirm", type=str, default=None, help="true/false")
     p_cfg.add_argument("--delay", type=float, default=None, help="Atraso em segundos (0-300)")
     p_cfg.add_argument("--max-flood", type=int, default=None, help="Espera máxima FloodWait (s)")
 
@@ -201,7 +203,8 @@ def format_profiles_overview(snapshot: StoreSnapshot) -> str:
         lines.append(
             f"\n[{marker}] {profile.name} "
             f"(only_links={opts.only_links}, drop_author={opts.drop_author}, "
-            f"only_own={opts.only_own_messages}, delay={opts.forward_delay_seconds:g}s, "
+            f"only_own={opts.only_own_messages}, ignore_bots={opts.ignore_bots}, "
+            f"confirm={opts.confirm_before_forward}, delay={opts.forward_delay_seconds:g}s, "
             f"max_flood={opts.max_flood_wait_seconds}s)"
         )
         if not profile.targets:
@@ -392,6 +395,16 @@ def _cmd_profile_offline(args: argparse.Namespace, env_file: Path) -> int:
                     if args.only_own is not None
                     else None
                 ),
+                ignore_bots=(
+                    parse_bool_text(args.ignore_bots, "--ignore-bots")
+                    if args.ignore_bots is not None
+                    else None
+                ),
+                confirm_before_forward=(
+                    parse_bool_text(args.confirm, "--confirm")
+                    if args.confirm is not None
+                    else None
+                ),
                 forward_delay_seconds=args.delay,
                 max_flood_wait_seconds=args.max_flood,
             )
@@ -429,8 +442,9 @@ async def _cmd_run(env_file: Path, *, send_startup_panel: bool = True) -> int:
                 peers=peers,
                 ignored_sender_ids=frozenset({int(bot_me.id)}),
                 on_batch_completed=panel.notify_delivery,
+                on_confirmation_requested=panel.request_confirmation,
             )
-            panel.set_stats_provider(lambda: engine.stats)
+            panel.attach_engine(engine)
 
             engine.register_handlers()
             panel.register_handlers()

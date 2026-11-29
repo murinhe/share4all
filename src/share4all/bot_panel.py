@@ -19,7 +19,12 @@ from typing import Any
 from telethon import Button, errors, events, functions, types
 
 from share4all.config import ConfigError, parse_bool_text, parse_peer_spec
-from share4all.forwarder import ForwardBatchResult, ForwardStats
+from share4all.forwarder import (
+    ForwardBatchResult,
+    ForwardingEngine,
+    ForwardStats,
+    PendingConfirmation,
+)
 from share4all.peers import PeerDirectory, PeerResolutionError, ResolvedPeer
 from share4all.storage import (
     ProfileRecord,
@@ -108,8 +113,8 @@ def _help_text() -> str:
         "`/chats [busca]` — Lista chats da sua conta para adicionar com 1 clique",
         "`/config` — Abre botões das opções do perfil ativo",
         (
-            "`/config <chave> <valor>` — Chaves: "
-            "`only_links`, `drop_author`, `only_own`, `delay`, `max_flood`"
+            "`/config <chave> <valor>` — Chaves: `only_links`, `drop_author`, "
+            "`only_own`, `ignore_bots`, `confirm`, `delay`, `max_flood`"
         ),
         "`/check [perfil]` — Valida remetente e destinos via MTProto",
         "`/status` — Mostra estado atual e contadores da sessão",
@@ -138,6 +143,8 @@ def render_main_panel(snapshot: StoreSnapshot) -> tuple[str, list[list[Any]]]:
             f"**Opções:** links={_bool_badge(opts.only_links)} | "
             f"ocultar_autor={_bool_badge(opts.drop_author)} | "
             f"só_minhas={_bool_badge(opts.only_own_messages)} | "
+            f"ignorar_bots={_bool_badge(opts.ignore_bots)} | "
+            f"confirmar={_bool_badge(opts.confirm_before_forward)} | "
             f"delay={opts.forward_delay_seconds:g}s"
         )
     else:
@@ -257,6 +264,8 @@ def render_options_panel(profile: ProfileRecord) -> tuple[str, list[list[Any]]]:
         f"• **Somente links (`only_links`):** {_bool_badge(opts.only_links)}",
         f"• **Ocultar remetente (`drop_author`):** {_bool_badge(opts.drop_author)}",
         f"• **Só minhas mensagens (`only_own`):** {_bool_badge(opts.only_own_messages)}",
+        f"• **Ignorar bots no grupo (`ignore_bots`):** {_bool_badge(opts.ignore_bots)}",
+        f"• **Confirmar antes de enviar (`confirm`):** {_bool_badge(opts.confirm_before_forward)}",
         f"• **Atraso entre envios (`delay`):** `{opts.forward_delay_seconds:g}s`",
         f"• **Espera máx. FloodWait (`max_flood`):** `{opts.max_flood_wait_seconds}s`",
         "",
@@ -283,11 +292,44 @@ def render_options_panel(profile: ProfileRecord) -> tuple[str, list[list[Any]]]:
         ],
         [
             Button.inline(
+                f"🤖 Ignorar bots: {_bool_badge(opts.ignore_bots)}",
+                data=f"tg:{profile.id}:ib".encode(),
+            )
+        ],
+        [
+            Button.inline(
+                f"✋ Confirmar envio: {_bool_badge(opts.confirm_before_forward)}",
+                data=f"tg:{profile.id}:cf".encode(),
+            )
+        ],
+        [
+            Button.inline(
                 f"⏱ Delay entre envios: {opts.forward_delay_seconds:g}s (trocar)",
                 data=f"dl:{profile.id}".encode(),
             )
         ],
         [Button.inline("⬅️ Voltar ao painel", data=b"m")],
+    ]
+    return "\n".join(lines), buttons
+
+
+def render_confirmation_prompt(pending: PendingConfirmation) -> tuple[str, list[list[Any]]]:
+    """Render the in-group confirmation prompt allowing edits before forwarding."""
+    item_label = (
+        f"álbum ({len(pending.message_ids)} itens)"
+        if len(pending.message_ids) > 1
+        else "mensagem"
+    )
+    lines = [
+        f"⏳ **Confirmação de envio — Perfil `{pending.profile_name}`**",
+        f"Pronto para encaminhar {item_label} para **{pending.target_count}** destino(s).",
+        "_Você pode editar sua mensagem acima antes de confirmar._",
+    ]
+    buttons = [
+        [
+            Button.inline("✅ Confirmar envio", data=f"cf:{pending.token}".encode()),
+            Button.inline("❌ Cancelar", data=f"cx:{pending.token}".encode()),
+        ]
     ]
     return "\n".join(lines), buttons
 
@@ -356,18 +398,25 @@ class BotControlPanel:
         peers: PeerDirectory,
         owner_user_id: int,
         stats_provider: Any = None,
+        engine: ForwardingEngine | None = None,
     ) -> None:
         self._bot = bot_client
         self._store = store
         self._peers = peers
         self._owner_user_id = owner_user_id
         self._stats_provider = stats_provider
+        self._engine = engine
         self._search_tokens: OrderedDict[int, str | None] = OrderedDict({0: None})
         self._next_token = 1
 
     def set_stats_provider(self, provider: Any) -> None:
         """Attach a callable returning live `ForwardStats` for `/status`."""
         self._stats_provider = provider
+
+    def attach_engine(self, engine: ForwardingEngine) -> None:
+        """Attach the forwarding engine for stats and confirmation callbacks."""
+        self._engine = engine
+        self._stats_provider = lambda: engine.stats
 
     def register_handlers(self) -> None:
         """Attach slash-command and inline CallbackQuery handlers to the bot client."""
@@ -404,32 +453,46 @@ class BotControlPanel:
                 err,
             )
 
+    @staticmethod
+    def _format_delivery_summary(profile_name: str, result: ForwardBatchResult) -> str:
+        total = len(result.deliveries)
+        if result.failed_count == 0:
+            return (
+                f"✅ **[{profile_name}]** Encaminhado para "
+                f"**{result.succeeded_count}/{total}** destinatário(s)."
+            )
+        failed_names = ", ".join(
+            f"{item.target.title} ({item.error or 'erro'})"
+            for item in result.deliveries
+            if not item.ok
+        )
+        return (
+            f"⚠️ **[{profile_name}]** {result.succeeded_count}/{total} entregues. "
+            f"Falhas: {_truncate(failed_names, 220)}"
+        )
+
     async def notify_delivery(
         self,
         profile: ProfileRecord,
         result: ForwardBatchResult,
     ) -> None:
         """Post a concise 1-line delivery summary in the control group after forwarding."""
-        total = len(result.deliveries)
-        if total == 0:
+        if not result.deliveries:
             return
         reply_to = result.message_ids[0] if result.message_ids else None
-        if result.failed_count == 0:
-            text = (
-                f"✅ **[{profile.name}]** Encaminhado para "
-                f"**{result.succeeded_count}/{total}** destinatário(s)."
-            )
-        else:
-            failed_names = ", ".join(
-                f"{item.target.title} ({item.error or 'erro'})"
-                for item in result.deliveries
-                if not item.ok
-            )
-            text = (
-                f"⚠️ **[{profile.name}]** {result.succeeded_count}/{total} entregues. "
-                f"Falhas: {_truncate(failed_names, 220)}"
-            )
+        text = self._format_delivery_summary(profile.name, result)
         await self._bot.send_message(result.source_chat_id, text, reply_to=reply_to)
+
+    async def request_confirmation(self, pending: PendingConfirmation) -> None:
+        """Post an inline confirmation prompt replying to the user's pending message."""
+        text, buttons = render_confirmation_prompt(pending)
+        reply_to = pending.message_ids[0] if pending.message_ids else None
+        await self._bot.send_message(
+            pending.source_chat_id,
+            text,
+            buttons=buttons,
+            reply_to=reply_to,
+        )
 
     def _register_search_query(self, query: str | None) -> int:
         if not query:
@@ -682,7 +745,7 @@ class BotControlPanel:
         if len(rest) != 2:
             await event.reply(
                 "Uso: `/config` ou `/config "
-                "<only_links|drop_author|only_own|delay|max_flood> <valor>`"
+                "<only_links|drop_author|only_own|ignore_bots|confirm|delay|max_flood> <valor>`"
             )
             return
 
@@ -704,6 +767,14 @@ class BotControlPanel:
             return self._store.update_profile_options(
                 profile_id, only_own_messages=parse_bool_text(raw_val, "only_own")
             )
+        if key in {"ignore_bots", "ignorar_bots", "no_bots"}:
+            return self._store.update_profile_options(
+                profile_id, ignore_bots=parse_bool_text(raw_val, "ignore_bots")
+            )
+        if key in {"confirm", "confirm_before_forward", "confirmar"}:
+            return self._store.update_profile_options(
+                profile_id, confirm_before_forward=parse_bool_text(raw_val, "confirm")
+            )
         if key in {"delay", "forward_delay_seconds"}:
             try:
                 delay = float(raw_val)
@@ -718,7 +789,7 @@ class BotControlPanel:
             return self._store.update_profile_options(profile_id, max_flood_wait_seconds=max_flood)
         raise ConfigError(
             f"Opção desconhecida: {key!r}. "
-            "Use: only_links, drop_author, only_own, delay, max_flood."
+            "Use: only_links, drop_author, only_own, ignore_bots, confirm, delay, max_flood."
         )
 
     async def _cmd_chats(self, event: Any, args: list[str]) -> None:
@@ -927,7 +998,70 @@ class BotControlPanel:
             await event.answer("Validação concluída")
             return
 
+        if action == "cf" and len(parts) == 2:
+            await self._handle_confirm_callback(event, token=int(parts[1]))
+            return
+
+        if action == "cx" and len(parts) == 2:
+            await self._handle_cancel_callback(event, token=int(parts[1]))
+            return
+
         await event.answer("Ação não reconhecida.", alert=True)
+
+    async def _handle_confirm_callback(self, event: Any, *, token: int) -> None:
+        if self._engine is None:
+            await event.answer("Motor de encaminhamento indisponível.", alert=True)
+            return
+        preview = self._engine.get_pending(token)
+        if preview is None:
+            await event.answer("Este envio já foi processado ou cancelado.")
+            return
+
+        await event.answer("Confirmado! Encaminhando...")
+        await self._safe_edit(
+            event,
+            f"⏳ **[{preview.profile_name}]** Encaminhando para "
+            f"{preview.target_count} destino(s)...",
+            [],
+        )
+        pending, profile, result = await self._engine.confirm_pending(token)
+        if pending is None or result is None:
+            return
+        if result.skipped_reason == "profile_deleted":
+            await self._safe_edit(
+                event,
+                f"❌ Perfil `{pending.profile_name}` foi removido antes da confirmação.",
+                [],
+            )
+            return
+        if result.skipped_reason == "no_targets":
+            await self._safe_edit(
+                event,
+                f"⚠️ Perfil `{pending.profile_name}` não possui destinos configurados.",
+                [],
+            )
+            return
+        if result.skipped_reason == "source_resolution_failed":
+            await self._safe_edit(
+                event,
+                "❌ Não foi possível resolver o grupo remetente para encaminhar.",
+                [],
+            )
+            return
+
+        label = profile.name if profile is not None else pending.profile_name
+        await self._safe_edit(event, self._format_delivery_summary(label, result), [])
+
+    async def _handle_cancel_callback(self, event: Any, *, token: int) -> None:
+        if self._engine is None:
+            await event.answer("Motor de encaminhamento indisponível.", alert=True)
+            return
+        pending = self._engine.cancel_pending(token)
+        if pending is None:
+            await event.answer("Este envio já foi processado ou cancelado.")
+            return
+        await self._safe_edit(event, f"❌ **[{pending.profile_name}]** Envio cancelado.", [])
+        await event.answer("Envio cancelado")
 
     def _require_profile_by_id(self, profile_id: int) -> ProfileRecord:
         profile = self._store.get_profile_by_id(profile_id)
@@ -947,6 +1081,14 @@ class BotControlPanel:
         if flag_key == "oo":
             return self._store.update_profile_options(
                 profile.id, only_own_messages=not profile.options.only_own_messages
+            )
+        if flag_key == "ib":
+            return self._store.update_profile_options(
+                profile.id, ignore_bots=not profile.options.ignore_bots
+            )
+        if flag_key == "cf":
+            return self._store.update_profile_options(
+                profile.id, confirm_before_forward=not profile.options.confirm_before_forward
             )
         raise StorageError(f"Chave de opção desconhecida: {flag_key!r}")
 
