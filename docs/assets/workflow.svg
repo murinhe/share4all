@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="330" viewBox="0 0 1200 330" fill="none" role="img" aria-label="Arquitetura Share4All: Grupo de Controle conectado ao Bot de Painel, Conta MTProto, SQLite e Destinos">
+  <defs>
+    <linearGradient id="wfBg" x1="0" y1="0" x2="1200" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A101F"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="edgeCyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#818CF8"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94A3B8"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="329" rx="18" fill="url(#wfBg)" stroke="#1E293B"/>
+
+  <!-- Section Title -->
+  <text x="32" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.4" fill="#64748B">FLUXO EM TEMPO REAL · PROCESSO ÚNICO</text>
+
+  <!-- Card 1: Grupo de Controle (Amber) -->
+  <g transform="translate(32, 62)">
+    <rect x="0" y="0" width="256" height="226" rx="16" fill="#111C32" stroke="#F59E0B" stroke-opacity="0.55" stroke-width="1.5"/>
+    <rect x="0" y="0" width="256" height="6" rx="3" fill="#F59E0B"/>
+    <text x="20" y="38" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#FEF3C7">Grupo de Controle</text>
+    <text x="20" y="58" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#FBBF24">ORIGEM ÚNICA</text>
+
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#CBD5E1">
+      <text x="20" y="92">• Cola links, fotos, vídeos e álbuns</text>
+      <text x="20" y="118">• Comandos /menu, /config, /chats</text>
+      <text x="20" y="144">• Reage em mídia de outro bot</text>
+      <text x="20" y="170">• Edita legenda antes de confirmar</text>
+    </g>
+
+    <rect x="18" y="188" width="220" height="24" rx="7" fill="#F59E0B" fill-opacity="0.12"/>
+    <text x="128" y="204" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#FDE68A">Apenas o dono da conta opera</text>
+  </g>
+
+  <!-- Card 2A: Bot de Painel (Indigo) -->
+  <g transform="translate(364, 62)">
+    <rect x="0" y="0" width="268" height="102" rx="14" fill="#111C32" stroke="#818CF8" stroke-opacity="0.55" stroke-width="1.5"/>
+    <rect x="0" y="0" width="6" height="102" rx="3" fill="#818CF8"/>
+    <text x="22" y="32" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#E0E7FF">Bot de Painel (@BotFather)</text>
+    <text x="22" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#CBD5E1">Interface inline no grupo: perfis, opções,</text>
+    <text x="22" y="72" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#CBD5E1">chats da conta e ✓ Enviar / ✕ Cancelar.</text>
+    <text x="22" y="91" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#A5B4FC">TELEGRAM_BOT_TOKEN · Group Privacy ok</text>
+  </g>
+
+  <!-- Card 2B: Conta MTProto (Sky Cyan) -->
+  <g transform="translate(364, 186)">
+    <rect x="0" y="0" width="268" height="102" rx="14" fill="#111C32" stroke="#38BDF8" stroke-opacity="0.55" stroke-width="1.5"/>
+    <rect x="0" y="0" width="6" height="102" rx="3" fill="#38BDF8"/>
+    <text x="22" y="32" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="15" font-weight="700" fill="#E0F2FE">Conta Pessoal (MTProto)</text>
+    <text x="22" y="54" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#CBD5E1">Lê mensagens/reações, clona sem tag e</text>
+    <text x="22" y="72" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#CBD5E1">sem legenda, controla delay e FloodWait.</text>
+    <text x="22" y="91" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#7DD3FC">Telethon · forward_messages nativo</text>
+  </g>
+
+  <!-- Card 3: SQLite (Slate/Violet) -->
+  <g transform="translate(690, 118)">
+    <rect x="0" y="0" width="180" height="114" rx="14" fill="#0D1629" stroke="#64748B" stroke-opacity="0.6" stroke-width="1.5"/>
+    <text x="90" y="32" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="14.5" font-weight="700" fill="#F1F5F9">SQLite Local</text>
+    <text x="90" y="50" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#94A3B8">data/share4all.db</text>
+    <line x1="18" y1="62" x2="162" y2="62" stroke="#1E293B"/>
+    <text x="90" y="82" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#CBD5E1">Perfis · Destinos</text>
+    <text x="90" y="100" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" fill="#CBD5E1">Opções · Estado</text>
+  </g>
+
+  <!-- Card 4: Destinos (Emerald) -->
+  <g transform="translate(924, 62)">
+    <rect x="0" y="0" width="244" height="226" rx="16" fill="#111C32" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.5"/>
+    <rect x="0" y="0" width="244" height="6" rx="3" fill="#10B981"/>
+    <text x="20" y="38" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="700" fill="#D1FAE5">Destinos do Perfil</text>
+    <text x="20" y="58" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#34D399">ENTREGA REAL MTPROTO</text>
+
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" fill="#CBD5E1">
+      <text x="20" y="92">● Perfis privados (sem @)</text>
+      <text x="20" y="118">● Perfis públicos (@user)</text>
+      <text x="20" y="144">● Grupos básicos &amp; privados</text>
+      <text x="20" y="170">● Supergrupos e canais</text>
+    </g>
+
+    <rect x="18" y="188" width="208" height="24" rx="7" fill="#10B981" fill-opacity="0.14"/>
+    <text x="122" y="204" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#6EE7B7">Mensagens Salvas (me) incluso</text>
+  </g>
+
+  <!-- Connectors -->
+  <!-- Control Group -> Bot Panel -->
+  <path d="M 288 135 C 324 135, 326 113, 358 113" stroke="#818CF8" stroke-width="2.2" fill="none" marker-end="url(#arrowIndigo)"/>
+  <!-- Control Group -> MTProto -->
+  <path d="M 288 215 C 324 215, 326 237, 358 237" stroke="#38BDF8" stroke-width="2.2" fill="none" marker-end="url(#arrowCyan)"/>
+  <!-- Bot Panel <-> SQLite -->
+  <path d="M 632 113 C 662 113, 662 152, 684 152" stroke="#94A3B8" stroke-width="1.8" stroke-dasharray="4 3" fill="none" marker-end="url(#arrowSlate)"/>
+  <!-- MTProto <-> SQLite -->
+  <path d="M 632 232 C 662 232, 662 198, 684 198" stroke="#94A3B8" stroke-width="1.8" stroke-dasharray="4 3" fill="none" marker-end="url(#arrowSlate)"/>
+  <!-- MTProto -> Destinos (curves cleanly underneath SQLite) -->
+  <path d="M 632 260 C 740 296, 848 286, 918 220" stroke="url(#edgeCyan)" stroke-width="2.6" fill="none" marker-end="url(#arrowEmerald)"/>
+  <text x="780" y="297" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#6EE7B7">forward com delay &amp; filtros</text>
+</svg>

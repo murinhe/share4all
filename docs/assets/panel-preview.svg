@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" fill="none" role="img" aria-label="Prévia real da interface do bot Share4All no Telegram: Painel /menu e Grade de Opções /config">
+  <defs>
+    <linearGradient id="uiBg" x1="0" y1="0" x2="1200" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#080E1A"/>
+      <stop offset="100%" stop-color="#0E1729"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="389" rx="18" fill="url(#uiBg)" stroke="#1E293B"/>
+
+  <!-- Left Mockup: /menu -->
+  <g transform="translate(36, 26)">
+    <text x="4" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#38BDF8">PAINEL PRINCIPAL · /menu</text>
+
+    <!-- Telegram message bubble -->
+    <rect x="0" y="28" width="548" height="148" rx="14" fill="#172133" stroke="#24344D"/>
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+      <text x="20" y="56" font-size="15.5" font-weight="700" fill="#F8FAFC">Share4All</text>
+      <text x="102" y="56" font-size="14" fill="#94A3B8">·</text>
+      <circle cx="122" cy="51" r="5" fill="#10B981"/>
+      <text x="134" y="56" font-size="14" font-weight="600" fill="#A7F3D0">Ativo</text>
+
+      <text x="20" y="86" font-size="13.5" font-weight="700" fill="#E2E8F0">Grupo:</text>
+      <text x="72" y="86" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#7DD3FC">controle-share4all</text>
+
+      <text x="20" y="109" font-size="13.5" font-weight="700" fill="#E2E8F0">Perfil:</text>
+      <text x="66" y="109" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#7DD3FC">Compartilhar</text>
+      <text x="168" y="109" font-size="13" fill="#CBD5E1">· 6 destino(s) ·</text>
+      <text x="256" y="109" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#A7F3D0">1s</text>
+
+      <text x="20" y="132" font-size="13.5" font-weight="700" fill="#E2E8F0">Regras:</text>
+      <text x="78" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#C7D2FE">Ignorar links · Ignorar bots · Ocultar autor · Confirmar</text>
+
+      <text x="20" y="160" font-size="12.5" font-style="italic" fill="#94A3B8">Selecione um perfil abaixo:</text>
+    </g>
+
+    <!-- Inline buttons grid (4 rows x 2 cols) -->
+    <g transform="translate(0, 184)" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="600" text-anchor="middle">
+      <!-- Row 1: Profiles -->
+      <rect x="0" y="0" width="270" height="34" rx="8" fill="#1E3A5F" stroke="#38BDF8" stroke-opacity="0.45"/>
+      <text x="135" y="21.5" fill="#E0F2FE">● Compartilhar (6)</text>
+      <rect x="278" y="0" width="270" height="34" rx="8" fill="#1D2B42" stroke="#2D405E"/>
+      <text x="413" y="21.5" fill="#CBD5E1">○ Tech (3)</text>
+
+      <!-- Row 2 -->
+      <rect x="0" y="40" width="270" height="34" rx="8" fill="#1D2B42" stroke="#2D405E"/>
+      <text x="135" y="61.5" fill="#E2E8F0">Destinos (6)</text>
+      <rect x="278" y="40" width="270" height="34" rx="8" fill="#1D2B42" stroke="#2D405E"/>
+      <text x="413" y="61.5" fill="#E2E8F0">Opções</text>
+
+      <!-- Row 3 -->
+      <rect x="0" y="80" width="270" height="34" rx="8" fill="#1D2B42" stroke="#2D405E"/>
+      <text x="135" y="101.5" fill="#E2E8F0">Chats da conta</text>
+      <rect x="278" y="80" width="270" height="34" rx="8" fill="#1D2B42" stroke="#2D405E"/>
+      <text x="413" y="101.5" fill="#E2E8F0">Validar</text>
+
+      <!-- Row 4 -->
+      <rect x="0" y="120" width="270" height="34" rx="8" fill="#1D2B42" stroke="#2D405E"/>
+      <text x="135" y="141.5" fill="#FDE68A">⏸ Pausar</text>
+      <rect x="278" y="120" width="270" height="34" rx="8" fill="#1D2B42" stroke="#2D405E"/>
+      <text x="413" y="141.5" fill="#CBD5E1">Atualizar</text>
+    </g>
+  </g>
+
+  <!-- Right Mockup: /config + Confirmation Card -->
+  <g transform="translate(616, 26)">
+    <text x="4" y="16" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.2" fill="#818CF8">OPÇÕES (/config) &amp; CONFIRMAÇÃO</text>
+
+    <!-- Options message bubble -->
+    <rect x="0" y="28" width="548" height="100" rx="14" fill="#172133" stroke="#24344D"/>
+    <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+      <text x="20" y="54" font-size="15" font-weight="700" fill="#F8FAFC">Opções ·</text>
+      <text x="90" y="54" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14" fill="#C7D2FE">Compartilhar</text>
+
+      <circle cx="25" cy="76" r="4.5" fill="#10B981"/>
+      <text x="36" y="80" font-size="12.5" fill="#CBD5E1">Ativo  ·</text>
+      <circle cx="94" cy="76" r="4.5" fill="#94A3B8"/>
+      <text x="105" y="80" font-size="12.5" fill="#CBD5E1">Desativado</text>
+
+      <text x="20" y="106" font-size="12.5" font-weight="700" fill="#E2E8F0">Delay:</text>
+      <text x="64" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" fill="#A7F3D0">1s</text>
+      <text x="84" y="106" font-size="12.5" fill="#94A3B8">·</text>
+      <text x="95" y="106" font-size="12.5" font-weight="700" fill="#E2E8F0">FloodWait máx.:</text>
+      <text x="198" y="106" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" fill="#7DD3FC">60s</text>
+    </g>
+
+    <!-- Options buttons grid (3 rows x 2 cols) -->
+    <g transform="translate(0, 134)" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12.5" font-weight="600" text-anchor="middle">
+      <rect x="0" y="0" width="270" height="32" rx="8" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45"/>
+      <text x="135" y="20.5" fill="#D1FAE5">● Ignorar links</text>
+      <rect x="278" y="0" width="270" height="32" rx="8" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45"/>
+      <text x="413" y="20.5" fill="#D1FAE5">● Ignorar bots</text>
+
+      <rect x="0" y="38" width="270" height="32" rx="8" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45"/>
+      <text x="135" y="58.5" fill="#D1FAE5">● Ocultar autor</text>
+      <rect x="278" y="38" width="270" height="32" rx="8" fill="#1D2B42" stroke="#2D405E"/>
+      <text x="413" y="58.5" fill="#94A3B8">○ Só minhas</text>
+
+      <rect x="0" y="76" width="270" height="32" rx="8" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45"/>
+      <text x="135" y="96.5" fill="#D1FAE5">● Confirmar</text>
+      <rect x="278" y="76" width="270" height="32" rx="8" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.4"/>
+      <text x="413" y="96.5" fill="#BAE6FD">Delay: 1s</text>
+    </g>
+
+    <!-- Confirmation Prompt Card -->
+    <g transform="translate(0, 256)">
+      <rect x="0" y="0" width="548" height="58" rx="12" fill="#172133" stroke="#F59E0B" stroke-opacity="0.4"/>
+      <text x="18" y="24" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#F8FAFC">Confirmar envio ·</text>
+      <text x="134" y="24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#FDE68A">Compartilhar</text>
+      <text x="18" y="44" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#94A3B8">Álbum (2 itens) → 6 destino(s) · edite sua mensagem antes de confirmar.</text>
+
+      <rect x="0" y="64" width="270" height="32" rx="8" fill="#10B981" fill-opacity="0.22" stroke="#34D399" stroke-opacity="0.6"/>
+      <text x="135" y="84.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#A7F3D0">✓ Enviar</text>
+      <rect x="278" y="64" width="270" height="32" rx="8" fill="#EF4444" fill-opacity="0.14" stroke="#F87171" stroke-opacity="0.45"/>
+      <text x="413" y="84.5" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13" font-weight="700" fill="#FCA5A5">✕ Cancelar</text>
+    </g>
+  </g>
+</svg>

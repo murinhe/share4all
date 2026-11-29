@@ -1,30 +1,99 @@
-# Share4All
+<div align="center">
 
-Ferramenta de compartilhamento no Telegram combinando **MTProto (sua conta pessoal)** + **Bot de painel interativo no grupo** + **perfis persistidos em SQLite**.
+<picture>
+  <img src="docs/assets/banner.svg" alt="Share4All — Encaminhamento inteligente no Telegram via MTProto, Bot de Painel e SQLite" width="100%" />
+</picture>
 
-### Como funciona
+<br />
 
-- **Bot no grupo de controle (`TELEGRAM_BOT_TOKEN`):** fornece o painel com **botões interativos** (`/menu`) para escolher o perfil ativo, alternar opções por perfil, navegar pelos chats da sua conta e executar comandos diretamente no grupo — restrito exclusivamente ao dono da conta pessoal.
-- **Conta pessoal via MTProto (`TELEGRAM_API_ID` / `TELEGRAM_API_HASH`):** monitora o grupo remetente e executa o **encaminhamento real** das mensagens/álbuns para todos os destinatários do perfil ativo, suportando:
-  - **Perfis privados** (sem `@username`, por ID ou contato)
-  - **Perfis públicos** (`@username` ou ID)
-  - **Grupos básicos** (privados ou públicos)
-  - **Supergrupos e canais** (privados ou públicos, por ID, link `t.me/c/...` ou convite `t.me/+...`)
-  - **Mensagens Salvas** (`me`)
-- **Banco SQLite leve (`data/share4all.db`):** guarda o grupo remetente, todos os perfis, os destinatários de cada perfil e as opções individuais de cada perfil (`ignore_links`, `ignore_bots`, `drop_author`, `only_own_messages`, `confirm_before_forward`, `delay`, `max_flood_wait_seconds`). O `.env` guarda apenas credenciais e sessão do Telethon.
-- **Reação em mensagem de bot no grupo de controle:** ao reagir (ex.: 👍) a uma mensagem ou álbum enviado por outro bot no grupo de controle (por exemplo, um bot de download com `ignore_links` e `ignore_bots` ativados), o Share4All reencaminha essa mensagem no próprio grupo **sem a tag de encaminhamento e sem a legenda da mídia** (`drop_author=True`, `drop_media_captions=True`) e a submete ao fluxo normal do perfil ativo (podendo enviar direto, pedir confirmação ou ignorar conforme as opções do perfil).
+[![Python](https://img.shields.io/badge/Python-3.11%2B-0284C7?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![Telethon](https://img.shields.io/badge/Telethon-MTProto-0EA5E9?style=for-the-badge&logo=telegram&logoColor=white)](https://docs.telethon.dev/)
+[![SQLite](https://img.shields.io/badge/SQLite-Perfis%20Locais-6366F1?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![Tests](https://img.shields.io/badge/Pytest-153%20passed-10B981?style=for-the-badge&logo=pytest&logoColor=white)](#estrutura-e-desenvolvimento)
+[![Mypy](https://img.shields.io/badge/mypy-strict-1E293B?style=for-the-badge&logo=python&logoColor=38BDF8)](#estrutura-e-desenvolvimento)
+
+<br />
+
+[Por que existe](#por-que-existe) ·
+[Como funciona](#como-funciona) ·
+[Interface](#interface-no-telegram) ·
+[Começar em 4 passos](#começar-em-4-passos) ·
+[Comandos](#painel-opções-e-comandos) ·
+[Configuração](#variáveis-de-ambiente-env) ·
+[Transparência](#segurança-e-transparência)
+
+</div>
+
+<p align="center">
+  <img src="docs/assets/divider.svg" alt="" width="100%" />
+</p>
+
+## Por que existe
+
+Se você envia vídeos, fotos, álbuns ou links para vários grupos e contatos diferentes no Telegram, ficar encaminhando um por um cansa rápido — e bots comuns da Bot API **não conseguem** encaminhar para conversas privadas nem para grupos onde o bot não foi adicionado.
+
+O **Share4All** resolve isso de forma direta, sem servidor web, sem banco externo e sem mágica escondida:
+
+- 🔵 **Sua conta pessoal (MTProto / Telethon)** monitora um **grupo de controle** e faz o encaminhamento real para qualquer destino que sua conta alcança — inclusive **perfis privados sem `@username`**, grupos fechados, supergrupos, canais e **Mensagens Salvas** (`me`).
+- 🟣 **Seu bot de painel (`@BotFather`)** mora dentro desse mesmo grupo e cuida só da interface: trocar perfis com 1 toque, navegar nos seus chats, alternar filtros e confirmar envios.
+- 🟢 **Um arquivo SQLite local (`data/share4all.db`)** guarda perfis, destinos e opções — seu `.env` fica enxuto só com credenciais e sessão.
 
 ---
 
-## Pré-requisitos
+## Como funciona
 
-- Python **3.11+** e [`uv`](https://docs.astral.sh/uv/)
-- Credenciais MTProto (`api_id` e `api_hash`) obtidas em [https://my.telegram.org/apps](https://my.telegram.org/apps)
-- Um bot criado no [@BotFather](https://t.me/BotFather) (`/newbot`) para obter `TELEGRAM_BOT_TOKEN` — **adicione este bot ao seu grupo de envio de links**
+<p align="center">
+  <img src="docs/assets/workflow.svg" alt="Arquitetura do Share4All: Grupo de Controle conectado ao Bot de Painel, Conta MTProto, SQLite e Destinos" width="100%" />
+</p>
 
----
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🔵 Perfis independentes com 1 toque</strong><br />
+      Crie perfis como <code>Amigos</code>, <code>Tech</code> ou <code>Trabalho</code> e alterne no <code>/menu</code>. Cada perfil tem seus próprios destinos, filtros e intervalo de envio.
+    </td>
+    <td width="50%" valign="top">
+      <strong>🟡 Fluxo com bots de download + reação</strong><br />
+      Ligue <code>Ignorar links</code> + <code>Ignorar bots</code> e cole links para seu bot de download baixar. Reaja 👍 na mídia que quiser: o Share4All clona a mídia (ou álbum) <strong>sem autor e sem legenda</strong> e passa pelo fluxo normal.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🟣 Confirmação com tempo para editar</strong><br />
+      Com <code>Confirmar</code> ativo, cada post aguarda <code>✓ Enviar</code> ou <code>✕ Cancelar</code>. Você pode editar legenda/texto antes de confirmar — e o filtro de links revalida após a edição.
+    </td>
+    <td width="50%" valign="top">
+      <strong>🟢 Pensado para rodar de verdade</strong><br />
+      Intervalo global entre envios (<code>delay</code>), retry automático para <code>FloodWait</code> e <code>SlowModeWait</code>, acompanhamento automático de migração grupo básico → supergrupo e deduplicação de eventos.
+    </td>
+  </tr>
+</table>
 
-## Configuração Rápida
+<p align="center">
+  <img src="docs/assets/divider.svg" alt="" width="100%" />
+</p>
+
+## Interface no Telegram
+
+Sem paredão de texto e sem precisar decorar comandos: o painel `/menu`, a grade compacta de `/config` e o cartão de confirmação foram pensados para leitura rápida no celular e no desktop.
+
+<p align="center">
+  <img src="docs/assets/panel-preview.svg" alt="Prévia real da interface do bot Share4All no Telegram: Painel /menu, Opções /config e Confirmação" width="100%" />
+</p>
+
+> [!TIP]
+> **Seletor visual de chats:** toque em **Chats da conta** (ou envie `/chats <busca>`) para ver seus perfis privados, grupos, supergrupos e canais com indicadores `🟢` / `⚪` e adicionar ou remover com 1 toque — sem copiar IDs manualmente.
+
+<p align="center">
+  <img src="docs/assets/divider.svg" alt="" width="100%" />
+</p>
+
+## Começar em 4 passos
+
+### Pré-requisitos
+- **Python 3.11+** e [`uv`](https://docs.astral.sh/uv/)
+- `api_id` e `api_hash` da sua conta em [my.telegram.org/apps](https://my.telegram.org/apps)
+- Um bot criado no [@BotFather](https://t.me/BotFather) (`/newbot`) para obter `TELEGRAM_BOT_TOKEN`
 
 ### 1. Instale as dependências
 
@@ -32,16 +101,19 @@ Ferramenta de compartilhamento no Telegram combinando **MTProto (sua conta pesso
 uv sync
 ```
 
-### 2. Crie e configure o `.env`
+### 2. Crie o `.env`
 
 ```bash
 cp .env.example .env
 ```
 
-Preencha no `.env`:
-- `TELEGRAM_API_ID` e `TELEGRAM_API_HASH` (sua conta pessoal)
-- `TELEGRAM_BOT_TOKEN` (token do bot criado no `@BotFather`)
-- *(Opcional)* `TELEGRAM_PHONE`, `TELEGRAM_SESSION_STRING` e demais parâmetros de sessão do Telethon
+Preencha apenas o essencial:
+
+```env
+TELEGRAM_API_ID=12345678
+TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+TELEGRAM_BOT_TOKEN=123456789:AAExampleBotTokenFromBotFatherHere
+```
 
 ### 3. Inicie o Share4All
 
@@ -49,110 +121,163 @@ Preencha no `.env`:
 uv run share4all run
 ```
 
-Na primeira execução, o Telethon solicitará o código de login (e 2FA, se habilitada) da sua conta pessoal.
+Na primeira execução, o Telethon solicitará o código de login (e senha 2FA, se habilitada) da sua conta pessoal para gravar a sessão local.
 
-### 4. Configure tudo direto dentro do grupo do Telegram
+### 4. Configure direto no grupo
 
-1. Adicione o seu bot ao grupo onde você cola os links.
-2. Envie **`/setgroup`** dentro desse grupo para defini-lo como grupo de controle/remetente no SQLite.
-3. Crie perfis com **`/newprofile Amigos`**, **`/newprofile Tech`**, etc.
-4. Envie **`/menu`** — o bot exibe o painel com botões para:
-   - **Trocar o perfil ativo** com 1 clique (todo link colado no grupo vai automaticamente para o perfil selecionado)
-   - **Chats da conta**: navegar nos seus perfis privados, grupos e supergrupos e adicionar/remover com 1 clique (sem precisar copiar IDs)
-   - **Destinos (N)**: visualizar e remover destinatários do perfil ativo
-   - **Opções**: ligar/desligar `ignore_links` (ignora totalmente mensagens que contenham links em qualquer posição), `ignore_bots` (ignora mensagens enviadas por outros bots no grupo), `drop_author`, `only_own`, `confirm` (exibe botões **✓ Enviar / ✕ Cancelar** para permitir editar a mensagem antes do envio) e ajustar `delay` **por perfil**
-   - **Validar**: testar a resolução MTProto do remetente e de todos os destinos do perfil ativo
-   - **⏸ Pausar / ▶ Retomar**: pausar envios temporariamente
+1. Crie um grupo privado no Telegram e adicione o seu bot nele.
+2. Envie **`/setgroup`** lá dentro para registrá-lo como grupo de controle.
+3. Crie um perfil com **`/newprofile Amigos`**.
+4. Envie **`/menu`** — escolha destinos em **Chats da conta**, ligue suas **Opções** e comece a compartilhar.
 
----
+> [!NOTE]
+> **Group Privacy no @BotFather:** você **não** precisa desativar o modo de privacidade do bot. Ele só recebe `/comandos` e cliques nos botões; quem lê mensagens normais e reações do grupo é a sua conta MTProto.
 
-## Comandos dentro do Grupo
+<p align="center">
+  <img src="docs/assets/divider.svg" alt="" width="100%" />
+</p>
 
-| Comando | Descrição |
+## Painel, Opções e Comandos
+
+### Opções por perfil (`/config` ou botão **Opções**)
+
+| Opção | Chave `/config` | Padrão | Comportamento |
+| :--- | :--- | :---: | :--- |
+| **Ignorar links** | `ignore_links` | `⚪ Off` | Ignora qualquer mensagem ou álbum com link (início, meio ou fim). |
+| **Ignorar bots** | `ignore_bots` | `⚪ Off` | Ignora mensagens enviadas por outros bots no grupo de controle. |
+| **Ocultar autor** | `drop_author` | `🟢 On` | Encaminha sem a tag *"Encaminhada de..."*. |
+| **Só minhas** | `only_own` | `⚪ Off` | Encaminha apenas mensagens enviadas pela sua própria conta. |
+| **Confirmar** | `confirm` | `⚪ Off` | Exibe `✓ Enviar / ✕ Cancelar` antes de enviar, permitindo editar antes. |
+| **Delay** | `delay` | `0.5s` | Pausa mínima global (`0`–`300`s) entre cada entrega, inclusive entre posts seguidos. |
+| **FloodWait máx.** | `max_flood` | `60s` | Espera máxima para retry automático em `FloodWaitError` / `SlowModeWaitError`. |
+
+### Comandos no grupo
+
+| Comando | Ação |
 | :--- | :--- |
-| `/menu` ou `/profiles` | Abre o painel interativo com botões dos perfis |
-| `/newprofile <nome>` | Cria um novo perfil no SQLite |
+| `/menu` · `/profiles` | Abre o painel principal com seletor de perfis e ações |
+| `/newprofile <nome>` | Cria um perfil no SQLite |
 | `/delprofile <nome>` | Remove um perfil e seus destinos |
-| `/use <nome>` ou `/use off` | Ativa um perfil ou pausa envios |
-| `/add <id/@user/link ...>` | Adiciona destino(s) ao perfil ativo (ou `/add -p <perfil> ...`) |
-| `/remove <id/@user ...>` | Remove destino(s) do perfil ativo (ou `/remove -p <perfil> ...`) |
-| `/targets [perfil]` | Lista destinos com botões de remoção |
-| `/chats [-p perfil] [busca]` | Lista chats da conta pessoal com botões para adicionar/remover |
-| `/config [-p perfil] [chave valor]` | Abre botões de opções ou altera `ignore_links`, `ignore_bots`, `drop_author`, `only_own`, `confirm`, `delay`, `max_flood` |
-| `/check [perfil]` | Valida remetente e destinos via MTProto |
-| `/status` | Mostra estado atual e estatísticas de entregas da sessão |
-| `/pause` / `/resume` | Pausa ou retoma encaminhamentos |
-| `/setgroup` | Define o grupo atual como grupo remetente/controle |
-| `/help` | Lista todos os comandos |
+| `/use <nome>` · `/use off` | Ativa um perfil ou pausa encaminhamentos |
+| `/chats [-p perfil] [busca]` | Lista chats da sua conta para adicionar/remover com 1 toque |
+| `/add [-p perfil] <id/@user/link ...>` | Adiciona destino(s) ao perfil |
+| `/remove [-p perfil] <id/@user ...>` | Remove destino(s) do perfil |
+| `/targets [perfil]` | Lista destinos paginados com botão de remoção |
+| `/config [-p perfil] [chave valor]` | Abre toggles inline ou altera uma opção diretamente |
+| `/check [perfil]` | Valida origem e todos os destinos ao vivo via MTProto |
+| `/status` | Mostra estado atual, perfil ativo e contadores da sessão |
+| `/pause` · `/resume` | Pausa ou retoma encaminhamentos |
+| `/setgroup` | Define o grupo atual como grupo de controle |
+| `/help` | Lista resumida de comandos |
 
-> **Nota sobre o modo de privacidade do bot:** como o bot só precisa receber `/comandos` e cliques em botões (enquanto sua conta pessoal lê os links normais), **não é necessário desativar o Group Privacy no @BotFather**.
-
----
-
-## Comandos da CLI (Terminal)
+### CLI no terminal
 
 ```bash
+# Runtime e sessão
 uv run share4all run [--no-startup-panel] [--env .env]
 uv run share4all login [--export-string] [--env .env]
 uv run share4all set-source <ID_OU_LINK>
 uv run share4all check [--profile NOME]
 uv run share4all list-chats [--search TEXTO] [--limit N]
 
-# Gerenciamento de perfis no SQLite via terminal:
+# Perfis e destinos via terminal
 uv run share4all profile list
 uv run share4all profile create <NOME>
 uv run share4all profile delete <NOME>
 uv run share4all profile use <NOME|off>
 uv run share4all profile add <NOME> <DEST1> [DEST2 ...]
 uv run share4all profile remove <NOME> <DEST1> [DEST2 ...]
-uv run share4all profile config <NOME> [--ignore-links true|false] [--ignore-bots true|false] [--drop-author true|false] [--only-own true|false] [--confirm true|false] [--delay 0.5] [--max-flood 60]
+uv run share4all profile config <NOME> \
+  [--ignore-links true|false] [--ignore-bots true|false] \
+  [--drop-author true|false] [--only-own true|false] \
+  [--confirm true|false] [--delay 0.5] [--max-flood 60]
 ```
 
----
+<p align="center">
+  <img src="docs/assets/divider.svg" alt="" width="100%" />
+</p>
 
-## Variáveis do `.env`
+## Variáveis de ambiente (`.env`)
 
 | Variável | Obrigatória | Padrão | Descrição |
 | :--- | :---: | :---: | :--- |
-| `TELEGRAM_API_ID` | Sim | — | `api_id` em `my.telegram.org` |
-| `TELEGRAM_API_HASH` | Sim | — | `api_hash` em `my.telegram.org` |
-| `TELEGRAM_BOT_TOKEN` | Sim (`run`) | — | Token do bot no `@BotFather` para o painel de botões no grupo |
+| `TELEGRAM_API_ID` | Sim | — | `api_id` obtido em `my.telegram.org` |
+| `TELEGRAM_API_HASH` | Sim | — | `api_hash` obtido em `my.telegram.org` |
+| `TELEGRAM_BOT_TOKEN` | Sim (`run`) | — | Token do bot criado no `@BotFather` |
 | `TELEGRAM_PHONE` | Não | — | Telefone E.164 (`+55...`) para agilizar o primeiro login |
-| `DATABASE_PATH` | Não | `data/share4all.db` | Caminho do banco SQLite de perfis e destinos |
-| `TELEGRAM_SESSION_PATH` | Não | `sessions/share4all` | Caminho base da sessão SQLite da conta pessoal |
-| `TELEGRAM_BOT_SESSION_PATH` | Não | `sessions/share4all_bot` | Caminho base da sessão SQLite do bot |
+| `DATABASE_PATH` | Não | `data/share4all.db` | Caminho do banco SQLite local |
 | `TELEGRAM_SESSION_STRING` | Não | — | `StringSession` da conta pessoal (tem prioridade sobre o arquivo `.session`) |
-| `TELEGRAM_DEVICE_MODEL` | Não | `Share4All` | Nome do dispositivo nas Sessões Ativas do Telegram |
-| `TELEGRAM_SYSTEM_VERSION` | Não | `MTProto` | Versão do sistema nas Sessões Ativas |
-| `TELEGRAM_APP_VERSION` | Não | `0.2.0` | Versão do app nas Sessões Ativas |
-| `TELEGRAM_LANG_CODE` | Não | `pt` | Idioma do cliente Telethon |
-| `TELEGRAM_SYSTEM_LANG_CODE` | Não | `pt-BR` | Idioma do sistema no cliente Telethon |
-| `TELEGRAM_TIMEOUT` | Não | `10` | Timeout de conexão MTProto (1–300s) |
-| `TELEGRAM_REQUEST_RETRIES` | Não | `5` | Tentativas automáticas por RPC (0–50) |
-| `TELEGRAM_CONNECTION_RETRIES` | Não | `5` | Tentativas de conexão/reconexão (0–50) |
-| `TELEGRAM_RETRY_DELAY` | Não | `1` | Espera entre reconexões (0–60s) |
-| `TELEGRAM_AUTO_RECONNECT` | Não | `true` | Reconexão automática |
-| `TELEGRAM_SEQUENTIAL_UPDATES` | Não | `false` | Updates estritamente sequenciais no Telethon |
-| `TELEGRAM_FLOOD_SLEEP_THRESHOLD` | Não | `60` | Limite (0–3600s) de espera automática interna do Telethon |
-| `TELEGRAM_USE_IPV6` | Não | `false` | Usar IPv6 na conexão MTProto |
-| `TELEGRAM_CATCH_UP` | Não | `false` | Recuperar updates perdidos ao reconectar |
-| `TELEGRAM_ENTITY_CACHE_LIMIT` | Não | `5000` | Limite em memória do cache de entidades (100–500000) |
 | `LOG_LEVEL` | Não | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` ou `CRITICAL` |
 
----
+<details>
+<summary><strong>⚙️ Parâmetros avançados de sessão e conexão do Telethon (17 opções)</strong></summary>
 
-## Segurança
+<br />
 
-- **Acesso restrito no grupo:** o bot valida `sender_id == dono_da_conta` em todos os comandos e cliques de botão; outros membros do grupo não podem alterar perfis nem listar seus chats privados.
-- **Anti-loop:** mensagens enviadas pelo bot e comandos iniciados com `/` nunca são encaminhados; o grupo remetente nunca pode ser adicionado como destino de nenhum perfil.
-- **Segredos e dados locais:** `.env`, `sessions/*.session` e `data/*.db` são ignorados no `.gitignore` e criados com permissões `0700` / `0600`.
+| Variável | Padrão | Descrição |
+| :--- | :---: | :--- |
+| `TELEGRAM_SESSION_PATH` | `sessions/share4all` | Caminho base da sessão SQLite da conta pessoal |
+| `TELEGRAM_BOT_SESSION_PATH` | `sessions/share4all_bot` | Caminho base da sessão SQLite do bot |
+| `TELEGRAM_DEVICE_MODEL` | `Share4All` | Nome do dispositivo exibido em *Sessões Ativas* |
+| `TELEGRAM_SYSTEM_VERSION` | `MTProto` | Versão do sistema exibida em *Sessões Ativas* |
+| `TELEGRAM_APP_VERSION` | `0.2.0` | Versão do app exibida em *Sessões Ativas* |
+| `TELEGRAM_LANG_CODE` | `pt` | Idioma do cliente Telethon |
+| `TELEGRAM_SYSTEM_LANG_CODE` | `pt-BR` | Idioma do sistema no cliente Telethon |
+| `TELEGRAM_TIMEOUT` | `10` | Timeout de conexão MTProto (`1`–`300`s) |
+| `TELEGRAM_REQUEST_RETRIES` | `5` | Tentativas automáticas por RPC (`0`–`50`) |
+| `TELEGRAM_CONNECTION_RETRIES` | `5` | Tentativas de conexão/reconexão (`0`–`50`) |
+| `TELEGRAM_RETRY_DELAY` | `1` | Espera entre reconexões (`0`–`60`s) |
+| `TELEGRAM_AUTO_RECONNECT` | `true` | Reconexão automática |
+| `TELEGRAM_SEQUENTIAL_UPDATES` | `false` | Processamento estritamente sequencial de updates |
+| `TELEGRAM_FLOOD_SLEEP_THRESHOLD` | `60` | Limite (`0`–`3600`s) de espera automática interna do Telethon |
+| `TELEGRAM_USE_IPV6` | `false` | Usar IPv6 na conexão MTProto |
+| `TELEGRAM_CATCH_UP` | `false` | Recuperar updates perdidos ao reconectar |
+| `TELEGRAM_ENTITY_CACHE_LIMIT` | `5000` | Limite em memória do cache de entidades (`100`–`500000`) |
 
----
+</details>
 
-## Desenvolvimento e Testes
+<p align="center">
+  <img src="docs/assets/divider.svg" alt="" width="100%" />
+</p>
+
+## Segurança e transparência
+
+> [!IMPORTANT]
+> **Controle estrito de dono único:** todos os comandos e cliques de botão exigem `sender_id == dono_da_conta`. Outros membros ou bots no grupo de controle não conseguem alterar perfis nem listar seus chats privados.
+
+- **Anti-loop e isolamento:** comandos `/`, mensagens do próprio bot e comandos direcionados a outros bots (`/cmd@OutroBot`) são ignorados; o grupo de controle nunca pode ser destino de nenhum perfil (inclusive após migração de grupo).
+- **Segredos e dados fora do Git:** `.env`, `sessions/` e `data/` ficam no `.gitignore` e são gravados com permissões `0700` / `0600`. Títulos dinâmicos e erros são escapados para evitar corrupção ou injeção de links em Markdown.
+
+> [!WARNING]
+> **Limitações honestas (vale saber antes de usar):**
+> - **Conta pessoal via MTProto:** respeite os limites do Telegram — configure um `delay` saudável (`1s`–`5s`) em perfis com vários destinos para evitar `FloodWait`.
+> - **Proteção `noforwards`:** se o chat de origem restringir encaminhamento, o próprio Telegram bloqueia o envio (`/check` sinaliza isso).
+> - **Uso pessoal / self-hosted:** roda como processo único leve com SQLite local — sem painel web, sem banco externo e sem multi-usuário.
+
+<p align="center">
+  <img src="docs/assets/divider.svg" alt="" width="100%" />
+</p>
+
+## Estrutura e desenvolvimento
+
+```text
+share4all/
+├── docs/assets/          # SVGs da documentação (banner, arquitetura, prévia do bot)
+├── src/share4all/
+│   ├── cli.py            # Entrypoint CLI, boot dos clientes e gestão offline
+│   ├── bot_panel.py      # Comandos no grupo, painel inline e confirmação
+│   ├── forwarder.py      # Motor MTProto, pacing, reações e deduplicação
+│   ├── peers.py          # Resolução de peers, cache aquecido e migração de grupos
+│   ├── storage.py        # SQLite (perfis, destinos, opções e migrações de schema)
+│   ├── links.py          # Detecção pura de links (entidades, previews, botões e texto)
+│   ├── client.py         # Sessões Telethon (arquivo SQLite ou StringSession)
+│   ├── config.py         # Validação de .env e parsing de destinos
+│   └── logging_setup.py  # Logs padronizados
+└── tests/                # 153 testes unitários e de regressão
+```
 
 ```bash
-uv run pytest
-uv run ruff check .
-uv run mypy src tests
+uv run pytest           # Suíte completa de testes
+uv run ruff check .     # Lint e estilo
+uv run mypy src tests   # Tipagem estrita
 ```
