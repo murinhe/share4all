@@ -8,7 +8,7 @@ from typing import Any
 from telethon import errors, events
 from telethon.tl import types
 
-from share4all.forwarder import ForwardBatchResult, ForwardingEngine
+from share4all.forwarder import ForwardBatchResult, ForwardingEngine, PendingConfirmation
 from share4all.peers import PeerKind, PeerResolutionError, ResolvedPeer
 from share4all.storage import ProfileOptions, ProfileRecord, ShareStore
 
@@ -22,11 +22,16 @@ class FakeMessage:
     raw_text: str = ""
     out: bool = False
     sender_id: int | None = 111
+    sender: Any = None
+    fetched_sender: Any = None
     grouped_id: int | None = None
     entities: list[Any] | None = None
     web_page: Any = None
     media: Any = None
     reply_markup: Any = None
+
+    async def get_sender(self) -> Any:
+        return self.fetched_sender if self.fetched_sender is not None else self.sender
 
 
 @dataclass
@@ -391,3 +396,126 @@ class TestForwardingEngine:
             )
             assert len(client.calls) == 3
             assert all(c["messages"] == [200, 201] for c in client.calls)
+
+    async def test_ignore_bots_option_filters_bot_senders_and_allows_humans(self) -> None:
+        other_bot = types.User(id=55555, first_name="RssBot", bot=True)
+        human = types.User(id=111, first_name="Pessoa", bot=False)
+
+        with _seed_store(
+            ProfileOptions(only_links=True, ignore_bots=True, forward_delay_seconds=0.0)
+        ) as store:
+            client = FakeForwardClient()
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # Direct sender.bot=True is skipped.
+            bot_msg = FakeMessage(
+                id=1, raw_text="https://example.com", sender_id=55555, sender=other_bot
+            )
+            r_bot = await engine.handle_messages(SOURCE_ID, (bot_msg,))
+            assert r_bot.skipped_reason == "bot_sender"
+
+            # Async get_sender() fallback also detects bot sender.
+            r_bot_async = await engine.handle_messages(
+                SOURCE_ID,
+                (
+                    FakeMessage(
+                        id=2,
+                        raw_text="https://example.com",
+                        sender_id=55555,
+                        fetched_sender=other_bot,
+                    ),
+                ),
+            )
+            assert r_bot_async.skipped_reason == "bot_sender"
+            assert client.calls == []
+
+            # Human message forwards normally.
+            r_human = await engine.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=3, raw_text="https://example.com", sender_id=111, sender=human),),
+            )
+            assert r_human.succeeded_count == 3
+
+        # With ignore_bots=False, other bots are allowed while our own control bot stays ignored.
+        with _seed_store(
+            ProfileOptions(only_links=True, ignore_bots=False, forward_delay_seconds=0.0)
+        ) as store:
+            client2 = FakeForwardClient()
+            engine2 = ForwardingEngine(
+                client=client2,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+            other_bot_msg = FakeMessage(
+                id=4, raw_text="https://example.com", sender_id=55555, sender=other_bot
+            )
+            r_other_bot = await engine2.handle_messages(SOURCE_ID, (other_bot_msg,))
+            assert r_other_bot.succeeded_count == 3
+
+            r_own_bot = await engine2.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=5, raw_text="https://example.com", sender_id=BOT_USER_ID),),
+            )
+            assert r_own_bot.skipped_reason == "ignored_sender"
+
+    async def test_confirm_before_forward_holds_until_confirmed_or_cancelled(self) -> None:
+        with _seed_store(
+            ProfileOptions(
+                only_links=True,
+                confirm_before_forward=True,
+                forward_delay_seconds=0.0,
+            )
+        ) as store:
+            client = FakeForwardClient()
+            requested: list[PendingConfirmation] = []
+
+            async def on_confirm_req(pending: PendingConfirmation) -> None:
+                requested.append(pending)
+
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                on_confirmation_requested=on_confirm_req,
+                sleep=_noop_sleep,
+                max_pending_confirmations=2,
+            )
+
+            # Message is held instead of immediately forwarded.
+            res = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=301, raw_text="https://example.com/draft"),)
+            )
+            assert res.skipped_reason == "awaiting_confirmation"
+            assert res.pending_token == 1
+            assert client.calls == []
+            assert len(requested) == 1
+            assert requested[0].message_ids == (301,)
+
+            # Confirm forwards once and atomically consumes the token.
+            pending, profile, fwd_res = await engine.confirm_pending(1)
+            assert pending is not None and profile is not None and fwd_res is not None
+            assert fwd_res.succeeded_count == 3
+            assert len(client.calls) == 3
+
+            # Double-confirm is an atomic no-op (zero duplicate sends).
+            again = await engine.confirm_pending(1)
+            assert again == (None, None, None)
+            assert len(client.calls) == 3
+
+            # Cancel discards pending entry without forwarding.
+            res2 = await engine.handle_messages(
+                SOURCE_ID, (FakeMessage(id=302, raw_text="https://example.com/cancel"),)
+            )
+            assert res2.pending_token == 2
+            cancelled = engine.cancel_pending(2)
+            assert cancelled is not None and cancelled.message_ids == (302,)
+            assert engine.cancel_pending(2) is None
+            assert len(client.calls) == 3

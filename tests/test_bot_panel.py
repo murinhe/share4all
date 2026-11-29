@@ -10,12 +10,19 @@ from telethon import types
 from share4all.bot_panel import (
     BotControlPanel,
     render_chats_browser,
+    render_confirmation_prompt,
     render_main_panel,
     render_options_panel,
     render_targets_panel,
 )
 from share4all.config import PeerSpec
-from share4all.forwarder import ForwardBatchResult, ForwardStats, TargetDeliveryResult
+from share4all.forwarder import (
+    ForwardBatchResult,
+    ForwardingEngine,
+    ForwardStats,
+    PendingConfirmation,
+    TargetDeliveryResult,
+)
 from share4all.peers import PeerKind, PeerResolutionError, ResolvedPeer
 from share4all.storage import ShareStore
 
@@ -341,6 +348,17 @@ class TestBotPanelWorkflows:
                 render_main_panel(snap),
                 render_targets_panel(loaded, page=0),
                 render_options_panel(loaded),
+                render_confirmation_prompt(
+                    PendingConfirmation(
+                        token=999999,
+                        source_chat_id=CONTROL_GROUP_ID,
+                        message_ids=(10, 11),
+                        profile_id=loaded.id,
+                        profile_name=loaded.name,
+                        target_count=1,
+                        created_at=0.0,
+                    )
+                ),
                 render_chats_browser(
                     profile=loaded,
                     dialogs=_sample_peers(),
@@ -352,3 +370,111 @@ class TestBotPanelWorkflows:
             ):
                 for payload in _all_callback_payloads(btns):
                     assert len(payload) <= 64
+
+    async def test_options_toggles_and_end_to_end_confirmation_buttons(self) -> None:
+        class _DummyUserClient:
+            def __init__(self) -> None:
+                self.forwarded: list[dict[str, Any]] = []
+
+            async def forward_messages(
+                self,
+                *,
+                entity: Any,
+                messages: int | list[int],
+                from_peer: Any,
+                drop_author: bool,
+            ) -> list[Any]:
+                self.forwarded.append(
+                    {"entity": entity, "messages": messages, "drop_author": drop_author}
+                )
+                return []
+
+        @dataclass
+        class _Msg:
+            id: int
+            raw_text: str
+            out: bool = True
+            sender_id: int = OWNER_ID
+
+        async def _noop_sleep(_: float) -> None:
+            return None
+
+        with ShareStore(":memory:") as store:
+            store.set_source_chat(CONTROL_GROUP_ID, str(CONTROL_GROUP_ID), "Controle")
+            profile = store.create_profile("Tech")
+            store.add_target(
+                profile.id,
+                peer_id=2001,
+                raw_spec="2001",
+                title="Perfil Privado",
+                kind="Perfil",
+                is_public=False,
+            )
+
+            bot = FakeBotClient()
+            user_client = _DummyUserClient()
+            peers = FakePeerDirectory(_sample_peers())
+            panel = BotControlPanel(
+                bot_client=bot,
+                store=store,
+                peers=peers,  # type: ignore[arg-type]
+                owner_user_id=OWNER_ID,
+            )
+            engine = ForwardingEngine(
+                client=user_client,
+                store=store,
+                peers=peers,  # type: ignore[arg-type]
+                on_confirmation_requested=panel.request_confirmation,
+                sleep=_noop_sleep,
+            )
+            panel.attach_engine(engine)
+
+            # Toggle ignore_bots and confirm_before_forward via inline option buttons.
+            cb_ib = FakeCallbackEvent(
+                CONTROL_GROUP_ID, OWNER_ID, f"tg:{profile.id}:ib".encode(), [], []
+            )
+            cb_cf = FakeCallbackEvent(
+                CONTROL_GROUP_ID, OWNER_ID, f"tg:{profile.id}:cf".encode(), [], []
+            )
+            await panel._on_callback(cb_ib)
+            await panel._on_callback(cb_cf)
+
+            reloaded = store.get_profile_by_id(profile.id)
+            assert reloaded is not None
+            assert reloaded.options.ignore_bots is True
+            assert reloaded.options.confirm_before_forward is True
+
+            # New link message triggers confirmation prompt instead of immediate forward.
+            res = await engine.handle_messages(
+                CONTROL_GROUP_ID, (_Msg(id=500, raw_text="https://example.com/editable"),)
+            )
+            assert res.skipped_reason == "awaiting_confirmation"
+            assert res.pending_token == 1
+            assert user_client.forwarded == []
+            assert len(bot.sent_messages) == 1
+            assert bot.sent_messages[0]["reply_to"] == 500
+            assert "editar sua mensagem" in bot.sent_messages[0]["message"]
+
+            # Non-owner tapping confirm is denied.
+            cb_other = FakeCallbackEvent(CONTROL_GROUP_ID, OTHER_USER_ID, b"cf:1", [], [])
+            await panel._on_callback(cb_other)
+            assert cb_other.answers == [("Acesso restrito ao dono da conta.", True)]
+            assert user_client.forwarded == []
+
+            # Owner tapping confirm forwards the message and edits prompt into receipt.
+            cb_ok = FakeCallbackEvent(CONTROL_GROUP_ID, OWNER_ID, b"cf:1", [], [])
+            await panel._on_callback(cb_ok)
+            assert len(user_client.forwarded) == 1
+            assert user_client.forwarded[0]["messages"] == 500
+            assert "1/1" in cb_ok.edits[-1][0]
+            assert cb_ok.edits[-1][1] == []
+
+            # Second message cancelled via Cancel button does not forward.
+            res2 = await engine.handle_messages(
+                CONTROL_GROUP_ID, (_Msg(id=501, raw_text="https://example.com/nope"),)
+            )
+            assert res2.pending_token == 2
+            cb_cancel = FakeCallbackEvent(CONTROL_GROUP_ID, OWNER_ID, b"cx:2", [], [])
+            await panel._on_callback(cb_cancel)
+            assert len(user_client.forwarded) == 1
+            assert "cancelado" in cb_cancel.edits[-1][0].lower()

@@ -116,6 +116,10 @@ def test_offline_profile_cli_commands_persist_in_sqlite(
                 "false",
                 "--drop-author",
                 "false",
+                "--ignore-bots",
+                "true",
+                "--confirm",
+                "true",
                 "--delay",
                 "2.0",
                 "--env",
@@ -133,6 +137,8 @@ def test_offline_profile_cli_commands_persist_in_sqlite(
         assert snap.active_profile is not None
         assert snap.active_profile.options.only_links is False
         assert snap.active_profile.options.drop_author is False
+        assert snap.active_profile.options.ignore_bots is True
+        assert snap.active_profile.options.confirm_before_forward is True
         assert snap.active_profile.options.forward_delay_seconds == 2.0
 
 

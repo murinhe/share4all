@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -179,3 +180,67 @@ class TestShareStore:
             assert store.is_paused() is True
             store.set_active_profile_by_name("geral")
             assert store.is_paused() is False
+
+    def test_migrates_v1_database_adding_ignore_bots_and_confirm_before_forward(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        db_path = tmp_path / "legacy_v1.db"
+        conn = sqlite3.connect(str(db_path))
+        with conn:
+            conn.executescript(
+                """
+                CREATE TABLE profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    only_links INTEGER NOT NULL DEFAULT 1,
+                    drop_author INTEGER NOT NULL DEFAULT 1,
+                    only_own_messages INTEGER NOT NULL DEFAULT 0,
+                    forward_delay_seconds REAL NOT NULL DEFAULT 0.5,
+                    max_flood_wait_seconds INTEGER NOT NULL DEFAULT 60,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE app_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    source_chat_id INTEGER,
+                    source_chat_raw TEXT,
+                    source_chat_title TEXT,
+                    active_profile_id INTEGER,
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE profile_targets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    raw_spec TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    is_public INTEGER NOT NULL DEFAULT 0,
+                    username TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(profile_id, peer_id)
+                );
+                INSERT INTO profiles (id, name, created_at, updated_at)
+                VALUES (1, 'Legado', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+                INSERT INTO app_state (id, active_profile_id, paused, updated_at)
+                VALUES (1, 1, 0, '2026-01-01T00:00:00+00:00');
+                PRAGMA user_version = 1;
+                """
+            )
+        conn.close()
+
+        with ShareStore(db_path) as store:
+            profile = store.get_profile_by_name("Legado")
+            assert profile is not None
+            assert profile.options.ignore_bots is False
+            assert profile.options.confirm_before_forward is False
+
+            updated = store.update_profile_options(
+                profile.id,
+                ignore_bots=True,
+                confirm_before_forward=True,
+            )
+            assert updated.options.ignore_bots is True
+            assert updated.options.confirm_before_forward is True
