@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from telethon import TelegramClient
+from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 
 from share4all.config import TelegramCredentials
@@ -163,7 +163,12 @@ async def ensure_bot_authorized(
 ) -> Any:
     """Connect and authenticate the control bot via `TELEGRAM_BOT_TOKEN`."""
     bot_token = credentials.require_bot_token()
-    await bot_client.start(bot_token=bot_token)
+    try:
+        await bot_client.start(bot_token=bot_token)
+    except (errors.AccessTokenInvalidError, errors.AccessTokenExpiredError) as err:
+        raise AuthenticationError(
+            "TELEGRAM_BOT_TOKEN inválido ou revogado. Gere um token válido no @BotFather."
+        ) from err
 
     bot_me = await bot_client.get_me()
     if bot_me is None or not getattr(bot_me, "bot", False):

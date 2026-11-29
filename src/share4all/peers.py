@@ -72,7 +72,7 @@ class ResolvedRouting:
         if any(target.peer_id == self.source.peer_id for target in self.targets):
             raise PeerResolutionError(
                 "Configuração inválida (risco de loop infinito): o chat remetente "
-                f"{self.source.display_summary()} também aparece em TARGET_CHATS."
+                f"{self.source.display_summary()} também aparece na lista de destinos."
             )
 
     def matches_source(self, peer_id: int) -> bool:
@@ -281,7 +281,7 @@ def _find_alternate_cached_entity(peer_id: int, cache: EntityWarmCache) -> Any |
         )
         logger.warning(
             "ID %s resolvido automaticamente para %r (ID canônico %s). "
-            "Você pode atualizar o .env para usar %s diretamente.",
+            "Prefira informar %s diretamente para evitar ambiguidades.",
             peer_id,
             label,
             canonical_id,
@@ -295,7 +295,7 @@ def _find_alternate_cached_entity(peer_id: int, cache: EntityWarmCache) -> Any |
     )
     raise PeerResolutionError(
         f"O ID {peer_id} é ambíguo e corresponde a múltiplos chats da sua conta: {descriptions}. "
-        "Use o ID completo (com prefixo '-' ou '-100') no .env."
+        "Informe o ID completo (com prefixo '-' ou '-100')."
     )
 
 
@@ -303,22 +303,43 @@ async def _resolve_by_peer_id(
     client: Any,
     peer_id: int,
     cache: EntityWarmCache,
+    *,
+    bypass_cache: bool = False,
 ) -> Any:
-    cached = cache.entities_by_id.get(peer_id)
-    if cached is not None:
-        return cached
+    if not bypass_cache:
+        cached = cache.entities_by_id.get(peer_id)
+        if cached is not None:
+            return cached
 
-    alternate = _find_alternate_cached_entity(peer_id, cache)
-    if alternate is not None:
-        return alternate
+        alternate = _find_alternate_cached_entity(peer_id, cache)
+        if alternate is not None:
+            return alternate
 
     try:
         return await client.get_entity(peer_id)
-    except (ValueError, errors.RPCError) as err:
+    except (KeyError, ValueError) as err:
+        if bypass_cache:
+            alternate = _find_alternate_cached_entity(peer_id, cache)
+            if alternate is not None:
+                canonical_id = int(utils.get_peer_id(alternate))
+                try:
+                    return await client.get_entity(canonical_id)
+                except (KeyError, ValueError, errors.RPCError) as alt_err:
+                    raise PeerResolutionError(
+                        f"Não foi possível resolver o ID {peer_id}. "
+                        "Confirme se sua conta participa do chat ou se há conversa/contato "
+                        "com o perfil (use `/chats` ou `share4all list-chats`)."
+                    ) from alt_err
         raise PeerResolutionError(
             f"Não foi possível resolver o ID {peer_id}. "
             "Confirme se sua conta participa do chat ou se há conversa/contato com o perfil "
-            "(use `share4all list-chats`)."
+            "(use `/chats` ou `share4all list-chats`)."
+        ) from err
+    except errors.RPCError as err:
+        raise PeerResolutionError(
+            f"Não foi possível resolver o ID {peer_id}. "
+            "Confirme se sua conta participa do chat ou se há conversa/contato com o perfil "
+            "(use `/chats` ou `share4all list-chats`)."
         ) from err
 
 
@@ -353,7 +374,11 @@ async def _resolve_by_invite(
         ) from err
     if isinstance(invite, types.ChatInviteAlready):
         return invite.chat
-    title = getattr(invite, "title", "grupo privado")
+    title = (
+        getattr(invite, "title", None)
+        or getattr(getattr(invite, "chat", None), "title", None)
+        or "grupo privado"
+    )
     raise PeerResolutionError(
         f"Sua conta ainda não é membro de {title!r} ({spec.safe_label()}). "
         "Entre no grupo/supergrupo pelo app do Telegram antes de usá-lo no Share4All."
@@ -364,15 +389,25 @@ async def _resolve_raw_entity(
     client: Any,
     spec: PeerSpec,
     cache: EntityWarmCache,
+    *,
+    bypass_cache: bool = False,
 ) -> Any:
     if spec.kind is PeerSpecKind.ME:
-        return await client.get_me()
+        try:
+            me = await client.get_me()
+        except errors.RPCError as err:
+            raise PeerResolutionError(
+                f"Não foi possível resolver Mensagens Salvas (`me`): {err}"
+            ) from err
+        if me is None:
+            raise PeerResolutionError("Não foi possível resolver Mensagens Salvas (`me`).")
+        return me
     if spec.kind is PeerSpecKind.PEER_ID and spec.peer_id is not None:
-        return await _resolve_by_peer_id(client, spec.peer_id, cache)
+        return await _resolve_by_peer_id(client, spec.peer_id, cache, bypass_cache=bypass_cache)
     if spec.kind is PeerSpecKind.USERNAME and spec.username is not None:
         try:
             return await client.get_entity(spec.username)
-        except (ValueError, errors.RPCError) as err:
+        except (KeyError, ValueError, errors.RPCError) as err:
             raise PeerResolutionError(
                 f"Não foi possível resolver o username @{spec.username}: {err}"
             ) from err
@@ -390,8 +425,14 @@ async def _follow_group_migration(client: Any, entity: Any) -> Any:
     migrated_to = getattr(entity, "migrated_to", None)
     if migrated_to is None:
         return entity
-    new_entity = await client.get_entity(migrated_to)
     old_id = utils.get_peer_id(entity)
+    try:
+        new_entity = await client.get_entity(migrated_to)
+    except (KeyError, ValueError, errors.RPCError) as err:
+        raise PeerResolutionError(
+            f"Grupo básico {old_id} foi migrado para supergrupo, "
+            f"mas não foi possível resolver o novo supergrupo: {err}"
+        ) from err
     new_id = utils.get_peer_id(new_entity)
     logger.warning(
         "Grupo básico %s foi migrado para supergrupo %s; usando o supergrupo.",
@@ -405,10 +446,18 @@ async def resolve_peer(
     client: Any,
     spec: PeerSpec,
     cache: EntityWarmCache,
+    *,
+    bypass_cache: bool = False,
 ) -> ResolvedPeer:
     """Resolve a single `PeerSpec` into a `ResolvedPeer` with cached `InputPeer`."""
-    entity = await _resolve_raw_entity(client, spec, cache)
-    entity = await _follow_group_migration(client, entity)
+    raw_entity = await _resolve_raw_entity(client, spec, cache, bypass_cache=bypass_cache)
+    if (
+        bypass_cache
+        and isinstance(raw_entity, types.Chat)
+        and getattr(raw_entity, "migrated_to", None) is not None
+    ):
+        cache.entities_by_id[int(utils.get_peer_id(raw_entity))] = raw_entity
+    entity = await _follow_group_migration(client, raw_entity)
 
     if isinstance(entity, (types.ChatForbidden, types.ChannelForbidden)):
         title = getattr(entity, "title", str(entity.id))
@@ -428,12 +477,18 @@ async def resolve_peer(
             f"Sua conta não participa do supergrupo/canal {entity.title!r} ({spec.safe_label()})."
         )
 
-    input_peer = (
-        types.InputPeerSelf()
-        if spec.kind is PeerSpecKind.ME
-        else await client.get_input_entity(entity)
-    )
-    return classify_entity(entity=entity, input_peer=input_peer, spec=spec)
+    if spec.kind is PeerSpecKind.ME:
+        input_peer: Any = types.InputPeerSelf()
+    else:
+        try:
+            input_peer = await client.get_input_entity(entity)
+        except (KeyError, ValueError, errors.RPCError) as err:
+            raise PeerResolutionError(
+                f"Não foi possível obter acesso MTProto para {spec.safe_label()}: {err}"
+            ) from err
+    resolved = classify_entity(entity=entity, input_peer=input_peer, spec=spec)
+    cache.entities_by_id[resolved.peer_id] = entity
+    return resolved
 
 
 async def _resolve_unique_peers(
@@ -504,8 +559,9 @@ async def list_account_dialogs(
             continue
 
         if query:
+            username_terms = [peer.username, f"@{peer.username}"] if peer.username else []
             haystack = " ".join(
-                filter(None, [peer.title, peer.username or "", str(peer.peer_id), peer.kind.value])
+                filter(None, [peer.title, *username_terms, str(peer.peer_id), peer.kind.value])
             ).lower()
             if query not in haystack:
                 continue
@@ -540,16 +596,22 @@ class PeerDirectory:
             return await self.warm()
         return self._cache
 
-    async def resolve(self, spec: PeerSpec, *, refresh_on_miss: bool = True) -> ResolvedPeer:
+    async def resolve(
+        self,
+        spec: PeerSpec,
+        *,
+        refresh_on_miss: bool = True,
+        bypass_cache: bool = False,
+    ) -> ResolvedPeer:
         """Resolve a `PeerSpec`, optionally refreshing dialogs once on cache miss."""
         cache = await self.ensure_cache()
         try:
-            peer = await resolve_peer(self._client, spec, cache)
+            peer = await resolve_peer(self._client, spec, cache, bypass_cache=bypass_cache)
         except PeerResolutionError:
             if not refresh_on_miss:
                 raise
             cache = await self.warm()
-            peer = await resolve_peer(self._client, spec, cache)
+            peer = await resolve_peer(self._client, spec, cache, bypass_cache=bypass_cache)
         self._resolved_by_id[peer.peer_id] = peer
         return peer
 
@@ -564,7 +626,16 @@ class PeerDirectory:
         if use_cached and peer_id in self._resolved_by_id:
             return self._resolved_by_id[peer_id]
         spec = PeerSpec(kind=PeerSpecKind.PEER_ID, raw=str(peer_id), peer_id=peer_id)
-        return await self.resolve(spec, refresh_on_miss=refresh_on_miss)
+        try:
+            return await self.resolve(
+                spec,
+                refresh_on_miss=refresh_on_miss,
+                bypass_cache=not use_cached,
+            )
+        except PeerResolutionError:
+            if not use_cached:
+                self._resolved_by_id.pop(peer_id, None)
+            raise
 
     def has_noforwards(self, peer_id: int) -> bool:
         """Return True if the cached entity for `peer_id` has content protection enabled."""

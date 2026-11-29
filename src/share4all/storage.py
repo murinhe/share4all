@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from share4all.config import ConfigError, PeerSpecKind, parse_peer_spec
+
 logger = logging.getLogger(__name__)
 
 _SCHEMA_VERSION = 4
@@ -310,7 +312,15 @@ class ShareStore:
         return paused
 
     def toggle_paused(self) -> bool:
-        return self.set_paused(not self.is_paused())
+        now = _utc_now()
+        with self._conn:
+            row = self._conn.execute("SELECT paused FROM app_state WHERE id = 1").fetchone()
+            new_paused = not bool(row and row["paused"])
+            self._conn.execute(
+                "UPDATE app_state SET paused = ?, updated_at = ? WHERE id = 1",
+                (1 if new_paused else 0, now),
+            )
+        return new_paused
 
     def get_active_profile_id(self) -> int | None:
         row = self._conn.execute("SELECT active_profile_id FROM app_state WHERE id = 1").fetchone()
@@ -665,23 +675,44 @@ class ShareStore:
         profile_id: int,
         query: str,
     ) -> TargetRecord | None:
-        """Find a target inside a profile by exact/unmarked ID or `@username`."""
+        """Find a target inside a profile by ID, `@username`, `t.me/...`, `raw_spec`, or `me`."""
         profile = self.get_profile_by_id(profile_id)
         if profile is None:
             return None
         cleaned = query.strip()
         if not cleaned:
             return None
+        lowered = cleaned.lower()
+
+        is_me_query = lowered in {"me", "self"}
+        numeric_value: int | None = int(cleaned) if _INT_STR_RE.match(cleaned) else None
         normalized_handle = cleaned.lstrip("@").lower()
-        numeric_value: int | None = None
-        if _INT_STR_RE.match(cleaned):
-            numeric_value = int(cleaned)
+
+        try:
+            spec = parse_peer_spec(cleaned)
+        except ConfigError:
+            spec = None
+        if spec is not None:
+            if spec.kind is PeerSpecKind.ME:
+                is_me_query = True
+            elif spec.kind is PeerSpecKind.PEER_ID and spec.peer_id is not None:
+                numeric_value = spec.peer_id
+            elif spec.kind is PeerSpecKind.USERNAME and spec.username is not None:
+                normalized_handle = spec.username.lower()
+
+        if is_me_query:
+            for target in profile.targets:
+                if target.kind == "Mensagens Salvas" or target.raw_spec.lower() in {"me", "self"}:
+                    return target
+
         raw_abs = _strip_marked_prefix(numeric_value) if numeric_value is not None else None
 
         for target in profile.targets:
             if numeric_value is not None and target.peer_id == numeric_value:
                 return target
             if target.username and target.username.lower() == normalized_handle:
+                return target
+            if target.raw_spec.strip().lower() == lowered:
                 return target
         if raw_abs is not None:
             for target in profile.targets:

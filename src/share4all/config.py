@@ -258,7 +258,7 @@ def parse_peer_spec(raw: str) -> PeerSpec:
 
 
 def parse_peer_list(raw: str, var_name: str = "destinos") -> tuple[PeerSpec, ...]:
-    """Parse a comma/semicolon/newline/space-separated list of peer specs."""
+    """Parse a comma/semicolon/newline-separated list of peer specs."""
     tokens = [part.strip() for part in re.split(r"[,;\n]+", raw) if part.strip()]
     if not tokens:
         raise ConfigError(f"{var_name} deve conter ao menos um chat/perfil.")
