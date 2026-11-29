@@ -17,7 +17,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 
 
@@ -47,6 +47,7 @@ class ProfileOptions:
     """Per-profile forwarding rules and rate-limiting bounds."""
 
     only_links: bool = True
+    only_media: bool = False
     drop_author: bool = True
     only_own_messages: bool = False
     ignore_bots: bool = False
@@ -55,6 +56,11 @@ class ProfileOptions:
     max_flood_wait_seconds: int = 60
 
     def __post_init__(self) -> None:
+        if self.only_links and self.only_media:
+            raise StorageError(
+                "only_links e only_media são mutuamente exclusivos "
+                "(only_media ignora totalmente mensagens com links)."
+            )
         if not math.isfinite(self.forward_delay_seconds) or not (
             0.0 <= self.forward_delay_seconds <= 300.0
         ):
@@ -185,6 +191,7 @@ class ShareStore:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     only_links INTEGER NOT NULL DEFAULT 1 CHECK (only_links IN (0, 1)),
+                    only_media INTEGER NOT NULL DEFAULT 0 CHECK (only_media IN (0, 1)),
                     drop_author INTEGER NOT NULL DEFAULT 1 CHECK (drop_author IN (0, 1)),
                     only_own_messages INTEGER NOT NULL DEFAULT 0
                         CHECK (only_own_messages IN (0, 1)),
@@ -238,11 +245,16 @@ class ShareStore:
             self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION};")
 
     def _migrate_profiles_columns(self) -> None:
-        """Idempotently add v2 profile columns to existing v1 SQLite databases."""
+        """Idempotently add newer profile columns to existing v1/v2 SQLite databases."""
         existing_cols = {
             str(row["name"])
             for row in self._conn.execute("PRAGMA table_info(profiles)").fetchall()
         }
+        if "only_media" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE profiles ADD COLUMN only_media INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (only_media IN (0, 1))"
+            )
         if "ignore_bots" not in existing_cols:
             self._conn.execute(
                 "ALTER TABLE profiles ADD COLUMN ignore_bots INTEGER NOT NULL DEFAULT 0 "
@@ -389,15 +401,16 @@ class ShareStore:
                 cursor = self._conn.execute(
                     """
                     INSERT INTO profiles (
-                        name, only_links, drop_author, only_own_messages,
+                        name, only_links, only_media, drop_author, only_own_messages,
                         ignore_bots, confirm_before_forward,
                         forward_delay_seconds, max_flood_wait_seconds,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         cleaned,
                         1 if opts.only_links else 0,
+                        1 if opts.only_media else 0,
                         1 if opts.drop_author else 0,
                         1 if opts.only_own_messages else 0,
                         1 if opts.ignore_bots else 0,
@@ -439,6 +452,7 @@ class ShareStore:
         profile_id: int,
         *,
         only_links: bool | None = None,
+        only_media: bool | None = None,
         drop_author: bool | None = None,
         only_own_messages: bool | None = None,
         ignore_bots: bool | None = None,
@@ -450,8 +464,17 @@ class ShareStore:
         if existing is None:
             raise ProfileNotFoundError(f"Perfil id={profile_id} não encontrado.")
 
+        # Enforce mutual exclusivity smoothly when toggling one mode on.
+        next_only_links = existing.options.only_links if only_links is None else only_links
+        next_only_media = existing.options.only_media if only_media is None else only_media
+        if only_media is True and only_links is None:
+            next_only_links = False
+        elif only_links is True and only_media is None:
+            next_only_media = False
+
         updated = ProfileOptions(
-            only_links=existing.options.only_links if only_links is None else only_links,
+            only_links=next_only_links,
+            only_media=next_only_media,
             drop_author=existing.options.drop_author if drop_author is None else drop_author,
             only_own_messages=(
                 existing.options.only_own_messages
@@ -482,13 +505,14 @@ class ShareStore:
             self._conn.execute(
                 """
                 UPDATE profiles
-                SET only_links = ?, drop_author = ?, only_own_messages = ?,
+                SET only_links = ?, only_media = ?, drop_author = ?, only_own_messages = ?,
                     ignore_bots = ?, confirm_before_forward = ?,
                     forward_delay_seconds = ?, max_flood_wait_seconds = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     1 if updated.only_links else 0,
+                    1 if updated.only_media else 0,
                     1 if updated.drop_author else 0,
                     1 if updated.only_own_messages else 0,
                     1 if updated.ignore_bots else 0,
@@ -548,6 +572,7 @@ class ShareStore:
             name=str(row["name"]),
             options=ProfileOptions(
                 only_links=bool(row["only_links"]),
+                only_media=bool(row["only_media"]),
                 drop_author=bool(row["drop_author"]),
                 only_own_messages=bool(row["only_own_messages"]),
                 ignore_bots=bool(row["ignore_bots"]),
