@@ -8,7 +8,12 @@ from typing import Any
 from telethon import errors, events
 from telethon.tl import types
 
-from share4all.forwarder import ForwardBatchResult, ForwardingEngine, PendingConfirmation
+from share4all.forwarder import (
+    ForwardBatchResult,
+    ForwardingEngine,
+    PendingConfirmation,
+    sync_migrated_source_chat,
+)
 from share4all.peers import PeerKind, PeerResolutionError, ResolvedPeer
 from share4all.storage import ProfileOptions, ProfileRecord, ShareStore
 
@@ -29,6 +34,8 @@ class FakeMessage:
     web_page: Any = None
     media: Any = None
     reply_markup: Any = None
+    reactions: Any = None
+    action: Any = None
 
     async def get_sender(self) -> Any:
         return self.fetched_sender if self.fetched_sender is not None else self.sender
@@ -172,8 +179,8 @@ async def _noop_sleep(_: float) -> None:
 
 
 class TestForwardingEngine:
-    async def test_forwards_link_message_with_pacing_and_notifies_callback(self) -> None:
-        opts = ProfileOptions(only_links=True, drop_author=True, forward_delay_seconds=0.5)
+    async def test_forwards_message_with_pacing_and_notifies_callback(self) -> None:
+        opts = ProfileOptions(ignore_links=False, drop_author=True, forward_delay_seconds=0.5)
         with _seed_store(opts) as store:
             client = FakeForwardClient()
             sleeps: list[float] = []
@@ -211,11 +218,11 @@ class TestForwardingEngine:
             assert engine.stats.batches_forwarded == 1
             assert engine.stats.deliveries_succeeded == 3
 
-    async def test_hot_switches_active_profile_and_per_profile_options_live(self) -> None:
-        opts_a = ProfileOptions(only_links=True, drop_author=True, forward_delay_seconds=0.0)
-        opts_b = ProfileOptions(only_links=False, drop_author=False, forward_delay_seconds=0.0)
+    async def test_hot_switches_active_profile_and_ignore_links_toggle_live(self) -> None:
+        opts_a = ProfileOptions(ignore_links=True, drop_author=True, forward_delay_seconds=0.0)
+        opts_b = ProfileOptions(ignore_links=False, drop_author=False, forward_delay_seconds=0.0)
         with _seed_store(opts_a) as store:
-            p2 = store.create_profile("SemFiltro", options=opts_b)
+            p2 = store.create_profile("ComLinks", options=opts_b)
             store.add_target(
                 p2.id,
                 peer_id=2001,
@@ -233,21 +240,44 @@ class TestForwardingEngine:
                 sleep=_noop_sleep,
             )
 
-            # Under profile 1 (only_links=True), plain text is skipped.
-            r1 = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=1, raw_text="Oi"),))
-            assert r1.skipped_reason == "no_link"
+            # Under profile 1 (ignore_links=True), links anywhere are ignored completely.
+            for idx, bad_text in enumerate(
+                (
+                    "https://example.com inicio",
+                    "meio https://example.com meio",
+                    "fim https://example.com",
+                    "vt.tiktok.com/abc",
+                ),
+                start=1,
+            ):
+                r_skip = await engine.handle_messages(
+                    SOURCE_ID,
+                    (FakeMessage(id=idx, raw_text=bad_text, media=types.MessageMediaPhoto()),),
+                )
+                assert r_skip.skipped_reason == "link_ignored"
             assert client.calls == []
 
-            # Switch active profile in SQLite live -> plain text now forwards to profile 2 only!
-            store.set_active_profile_by_name("SemFiltro")
-            r2 = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=2, raw_text="Oi"),))
-            assert r2.profile_name == "SemFiltro"
-            assert r2.succeeded_count == 1
+            # Message without link forwards under profile 1.
+            r_clean = await engine.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=10, raw_text="Foto sem link", media=types.MessageMediaPhoto()),),
+            )
+            assert r_clean.succeeded_count == 3
+
+            # Switch active profile in SQLite live -> links now forward to profile 2 only.
+            client.calls.clear()
+            store.set_active_profile_by_name("ComLinks")
+            r_link = await engine.handle_messages(
+                SOURCE_ID,
+                (FakeMessage(id=11, raw_text="Veja https://example.com"),),
+            )
+            assert r_link.profile_name == "ComLinks"
+            assert r_link.succeeded_count == 1
             assert [c["target_id"] for c in client.calls] == [2001]
             assert client.calls[0]["drop_author"] is False
 
     async def test_ignores_bot_messages_commands_and_paused_state(self) -> None:
-        with _seed_store(ProfileOptions(only_links=False, forward_delay_seconds=0.0)) as store:
+        with _seed_store(ProfileOptions(ignore_links=False, forward_delay_seconds=0.0)) as store:
             client = FakeForwardClient()
             engine = ForwardingEngine(
                 client=client,
@@ -257,21 +287,18 @@ class TestForwardingEngine:
                 sleep=_noop_sleep,
             )
 
-            # Message sent by control bot (even with link) must be ignored.
             r_bot = await engine.handle_messages(
                 SOURCE_ID,
                 (FakeMessage(id=10, raw_text="https://example.com", sender_id=BOT_USER_ID),),
             )
             assert r_bot.skipped_reason == "ignored_sender"
 
-            # Slash command containing URL must NEVER be forwarded.
             r_cmd = await engine.handle_messages(
                 SOURCE_ID,
                 (FakeMessage(id=11, raw_text="/add https://t.me/+SecretHash"),),
             )
             assert r_cmd.skipped_reason == "command"
 
-            # Paused state skips forwarding cleanly.
             store.set_paused(True)
             r_paused = await engine.handle_messages(
                 SOURCE_ID,
@@ -282,7 +309,7 @@ class TestForwardingEngine:
 
     async def test_respects_only_own_messages_and_albums_deduplication(self) -> None:
         with _seed_store(
-            ProfileOptions(only_links=True, only_own_messages=True, forward_delay_seconds=0.0)
+            ProfileOptions(ignore_links=False, only_own_messages=True, forward_delay_seconds=0.0)
         ) as store:
             client = FakeForwardClient()
             engine = ForwardingEngine(
@@ -293,13 +320,13 @@ class TestForwardingEngine:
             )
 
             r_in = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=10, raw_text="https://example.com", out=False),)
+                SOURCE_ID, (FakeMessage(id=10, raw_text="Oi", out=False),)
             )
             assert r_in.skipped_reason == "not_own_message"
 
             album = [
                 FakeMessage(id=101, raw_text="", out=True),
-                FakeMessage(id=102, raw_text="https://example.org/album", out=True),
+                FakeMessage(id=102, raw_text="Legenda", out=True),
             ]
             r_ok = await engine.handle_messages(SOURCE_ID, album)
             assert r_ok.succeeded_count == 3
@@ -332,14 +359,13 @@ class TestForwardingEngine:
                 sleep=fake_sleep,
             )
             res = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=77, raw_text="https://example.com"),)
+                SOURCE_ID, (FakeMessage(id=77, raw_text="Mensagem"),)
             )
             assert sleeps == [5.0]
             assert res.succeeded_count == 2
             assert res.failed_count == 1
             assert res.deliveries[0].retried_after_flood_wait is True
 
-        # Unresolvable target does not block remaining targets.
         with _seed_store(ProfileOptions(forward_delay_seconds=0.0)) as store:
             client2 = FakeForwardClient()
             engine2 = ForwardingEngine(
@@ -349,12 +375,11 @@ class TestForwardingEngine:
                 sleep=_noop_sleep,
             )
             res2 = await engine2.handle_messages(
-                SOURCE_ID, (FakeMessage(id=78, raw_text="https://example.com"),)
+                SOURCE_ID, (FakeMessage(id=78, raw_text="Mensagem"),)
             )
             assert res2.succeeded_count == 2
             assert res2.failed_count == 1
 
-        # ChatForwardsRestrictedError & PeerFloodError abort batch immediately.
         for err in (
             errors.ChatForwardsRestrictedError(request=None),
             errors.PeerFloodError(request=None),
@@ -368,7 +393,7 @@ class TestForwardingEngine:
                     sleep=_noop_sleep,
                 )
                 res3 = await engine3.handle_messages(
-                    SOURCE_ID, (FakeMessage(id=79, raw_text="https://example.com"),)
+                    SOURCE_ID, (FakeMessage(id=79, raw_text="Mensagem"),)
                 )
                 assert len(client3.calls) == 1
                 assert res3.failed_count == 3
@@ -385,14 +410,27 @@ class TestForwardingEngine:
                 sleep=_noop_sleep,
             )
             engine.register_handlers()
-            assert len(client.handlers) == 2
+            assert len(client.handlers) == 4
 
             new_msg_cb, new_msg_event = client.handlers[0]
             album_cb, album_event = client.handlers[1]
+            reaction_cb, reaction_event = client.handlers[2]
+            edited_cb, edited_event = client.handlers[3]
             assert isinstance(new_msg_event, events.NewMessage)
             assert isinstance(album_event, events.Album)
+            assert isinstance(reaction_event, events.Raw)
+            assert reaction_event.types is types.UpdateMessageReactions
+            assert isinstance(edited_event, events.MessageEdited)
+            assert callable(reaction_cb) and callable(edited_cb)
 
-            grouped_msg = FakeMessage(id=200, raw_text="https://example.com", grouped_id=999)
+            bot_client = FakeForwardClient()
+            engine.register_bot_reaction_handler(bot_client)
+            assert len(bot_client.handlers) == 1
+            _, bot_reaction_event = bot_client.handlers[0]
+            assert isinstance(bot_reaction_event, events.Raw)
+            assert bot_reaction_event.types is types.UpdateBotMessageReaction
+
+            grouped_msg = FakeMessage(id=200, raw_text="Foto", grouped_id=999)
             await new_msg_cb(FakeNewMessageEvent(chat_id=SOURCE_ID, message=grouped_msg))
             assert client.calls == []
 
@@ -409,9 +447,7 @@ class TestForwardingEngine:
         other_bot = types.User(id=55555, first_name="RssBot", bot=True)
         human = types.User(id=111, first_name="Pessoa", bot=False)
 
-        with _seed_store(
-            ProfileOptions(only_links=True, ignore_bots=True, forward_delay_seconds=0.0)
-        ) as store:
+        with _seed_store(ProfileOptions(ignore_bots=True, forward_delay_seconds=0.0)) as store:
             client = FakeForwardClient()
             engine = ForwardingEngine(
                 client=client,
@@ -421,39 +457,24 @@ class TestForwardingEngine:
                 sleep=_noop_sleep,
             )
 
-            # Direct sender.bot=True is skipped.
-            bot_msg = FakeMessage(
-                id=1, raw_text="https://example.com", sender_id=55555, sender=other_bot
-            )
+            bot_msg = FakeMessage(id=1, raw_text="Oi", sender_id=55555, sender=other_bot)
             r_bot = await engine.handle_messages(SOURCE_ID, (bot_msg,))
             assert r_bot.skipped_reason == "bot_sender"
 
-            # Async get_sender() fallback also detects bot sender.
             r_bot_async = await engine.handle_messages(
                 SOURCE_ID,
-                (
-                    FakeMessage(
-                        id=2,
-                        raw_text="https://example.com",
-                        sender_id=55555,
-                        fetched_sender=other_bot,
-                    ),
-                ),
+                (FakeMessage(id=2, raw_text="Oi", sender_id=55555, fetched_sender=other_bot),),
             )
             assert r_bot_async.skipped_reason == "bot_sender"
             assert client.calls == []
 
-            # Human message forwards normally.
             r_human = await engine.handle_messages(
                 SOURCE_ID,
-                (FakeMessage(id=3, raw_text="https://example.com", sender_id=111, sender=human),),
+                (FakeMessage(id=3, raw_text="Oi", sender_id=111, sender=human),),
             )
             assert r_human.succeeded_count == 3
 
-        # With ignore_bots=False, other bots are allowed while our own control bot stays ignored.
-        with _seed_store(
-            ProfileOptions(only_links=True, ignore_bots=False, forward_delay_seconds=0.0)
-        ) as store:
+        with _seed_store(ProfileOptions(ignore_bots=False, forward_delay_seconds=0.0)) as store:
             client2 = FakeForwardClient()
             engine2 = ForwardingEngine(
                 client=client2,
@@ -462,25 +483,19 @@ class TestForwardingEngine:
                 ignored_sender_ids=frozenset({BOT_USER_ID}),
                 sleep=_noop_sleep,
             )
-            other_bot_msg = FakeMessage(
-                id=4, raw_text="https://example.com", sender_id=55555, sender=other_bot
-            )
+            other_bot_msg = FakeMessage(id=4, raw_text="Oi", sender_id=55555, sender=other_bot)
             r_other_bot = await engine2.handle_messages(SOURCE_ID, (other_bot_msg,))
             assert r_other_bot.succeeded_count == 3
 
             r_own_bot = await engine2.handle_messages(
                 SOURCE_ID,
-                (FakeMessage(id=5, raw_text="https://example.com", sender_id=BOT_USER_ID),),
+                (FakeMessage(id=5, raw_text="Oi", sender_id=BOT_USER_ID),),
             )
             assert r_own_bot.skipped_reason == "ignored_sender"
 
     async def test_confirm_before_forward_holds_until_confirmed_or_cancelled(self) -> None:
         with _seed_store(
-            ProfileOptions(
-                only_links=True,
-                confirm_before_forward=True,
-                forward_delay_seconds=0.0,
-            )
+            ProfileOptions(confirm_before_forward=True, forward_delay_seconds=0.0)
         ) as store:
             client = FakeForwardClient()
             requested: list[PendingConfirmation] = []
@@ -497,9 +512,8 @@ class TestForwardingEngine:
                 max_pending_confirmations=2,
             )
 
-            # Message is held instead of immediately forwarded.
             res = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=301, raw_text="https://example.com/draft"),)
+                SOURCE_ID, (FakeMessage(id=301, raw_text="Rascunho"),)
             )
             assert res.skipped_reason == "awaiting_confirmation"
             assert res.pending_token == 1
@@ -507,20 +521,17 @@ class TestForwardingEngine:
             assert len(requested) == 1
             assert requested[0].message_ids == (301,)
 
-            # Confirm forwards once and atomically consumes the token.
             pending, profile, fwd_res = await engine.confirm_pending(1)
             assert pending is not None and profile is not None and fwd_res is not None
             assert fwd_res.succeeded_count == 3
             assert len(client.calls) == 3
 
-            # Double-confirm is an atomic no-op (zero duplicate sends).
             again = await engine.confirm_pending(1)
             assert again == (None, None, None)
             assert len(client.calls) == 3
 
-            # Cancel discards pending entry without forwarding.
             res2 = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=302, raw_text="https://example.com/cancel"),)
+                SOURCE_ID, (FakeMessage(id=302, raw_text="Cancelar"),)
             )
             assert res2.pending_token == 2
             cancelled = engine.cancel_pending(2)
@@ -535,13 +546,8 @@ class TestForwardingEngine:
             store.set_source_chat(SOURCE_ID, str(SOURCE_ID), "Origem")
             profile = store.create_profile(
                 "ComDelay",
-                options=ProfileOptions(
-                    only_links=True,
-                    confirm_before_forward=True,
-                    forward_delay_seconds=5.0,
-                ),
+                options=ProfileOptions(confirm_before_forward=True, forward_delay_seconds=5.0),
             )
-            # Even with a single target, consecutive posts must respect the delay.
             store.add_target(
                 profile.id,
                 peer_id=2001,
@@ -567,27 +573,18 @@ class TestForwardingEngine:
                 clock=lambda: now[0],
             )
 
-            r1 = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=401, raw_text="https://example.com/1"),)
-            )
-            r2 = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=402, raw_text="https://example.com/2"),)
-            )
-            r3 = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=403, raw_text="https://example.com/3"),)
-            )
+            r1 = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=401, raw_text="Post 1"),))
+            r2 = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=402, raw_text="Post 2"),))
+            r3 = await engine.handle_messages(SOURCE_ID, (FakeMessage(id=403, raw_text="Post 3"),))
             assert r1.pending_token == 1 and r2.pending_token == 2 and r3.pending_token == 3
 
-            # Confirm post 1 -> sends immediately at t=10.0.
             await engine.confirm_pending(1)
             assert sleeps == []
 
-            # Confirm post 2 after 1.5s (t=11.5) -> must sleep remaining 3.5s before sending!
             now[0] += 1.5
             await engine.confirm_pending(2)
             assert sleeps == [3.5]
 
-            # Confirm post 3 after 20s idle (t=35.0) -> no extra sleep needed.
             now[0] += 20.0
             await engine.confirm_pending(3)
             assert sleeps == [3.5]
@@ -611,129 +608,15 @@ class TestForwardingEngine:
                 sleep=fake_sleep,
             )
             res = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=505, raw_text="https://example.com/slow"),)
+                SOURCE_ID, (FakeMessage(id=505, raw_text="Post lento"),)
             )
             assert sleeps == [4.0]
             assert res.succeeded_count == 3
             assert res.deliveries[2].retried_after_flood_wait is True
 
-    async def test_vt_tiktok_and_youtube_si_block_text_and_strip_media_captions(self) -> None:
-        # Even when profile has drop_author=False, stripping media caption forces drop_author=True.
-        opts = ProfileOptions(only_links=False, drop_author=False, forward_delay_seconds=0.0)
-        with _seed_store(opts) as store:
-            client = FakeForwardClient()
-            engine = ForwardingEngine(
-                client=client,
-                store=store,
-                peers=FakePeerDir(),  # type: ignore[arg-type]
-                sleep=_noop_sleep,
-            )
-
-            # Plain text starting with vt.tiktok.com -> never processed.
-            r_tt_txt = await engine.handle_messages(
-                SOURCE_ID,
-                (FakeMessage(id=601, raw_text="vt.tiktok.com/ZSN12345/"),),
-            )
-            assert r_tt_txt.skipped_reason == "blocked_vt_tiktok"
-
-            # Plain text containing YouTube ?si= -> never processed.
-            r_yt_txt = await engine.handle_messages(
-                SOURCE_ID,
-                (FakeMessage(id=602, raw_text="Olha https://youtu.be/abc?si=track123"),),
-            )
-            assert r_yt_txt.skipped_reason == "blocked_youtube_si"
-            assert client.calls == []
-
-            # Media with vt.tiktok.com caption -> forwarded with caption stripped!
-            r_tt_media = await engine.handle_messages(
-                SOURCE_ID,
-                (
-                    FakeMessage(
-                        id=603,
-                        raw_text="Vídeo https://vt.tiktok.com/ZSN12345/",
-                        media=types.MessageMediaDocument(),
-                    ),
-                ),
-            )
-            assert r_tt_media.succeeded_count == 3
-            assert all(c["drop_media_captions"] is True for c in client.calls)
-            assert all(c["drop_author"] is True for c in client.calls)
-
-            # Media with YouTube ?si= caption -> forwarded with caption stripped!
-            client.calls.clear()
-            r_yt_media = await engine.handle_messages(
-                SOURCE_ID,
-                (
-                    FakeMessage(
-                        id=604,
-                        raw_text="Clipe https://www.youtube.com/watch?v=abc&si=xyz",
-                        media=types.MessageMediaPhoto(),
-                    ),
-                ),
-            )
-            assert r_yt_media.succeeded_count == 3
-            assert all(c["drop_media_captions"] is True for c in client.calls)
-            assert all(c["drop_author"] is True for c in client.calls)
-
-            # Normal media without blocked links keeps caption and profile's drop_author=False.
-            client.calls.clear()
-            r_normal_media = await engine.handle_messages(
-                SOURCE_ID,
-                (
-                    FakeMessage(
-                        id=605,
-                        raw_text="Clipe limpo https://youtu.be/abc",
-                        media=types.MessageMediaPhoto(),
-                    ),
-                ),
-            )
-            assert r_normal_media.succeeded_count == 3
-            assert all(c["drop_media_captions"] is False for c in client.calls)
-            assert all(c["drop_author"] is False for c in client.calls)
-
-    async def test_only_media_mode_ignores_all_links_and_forwards_only_clean_media(self) -> None:
-        opts = ProfileOptions(only_links=False, only_media=True, forward_delay_seconds=0.0)
-        with _seed_store(opts) as store:
-            client = FakeForwardClient()
-            engine = ForwardingEngine(
-                client=client,
-                store=store,
-                peers=FakePeerDir(),  # type: ignore[arg-type]
-                sleep=_noop_sleep,
-            )
-
-            r_text = await engine.handle_messages(
-                SOURCE_ID, (FakeMessage(id=701, raw_text="Oi sem mídia"),)
-            )
-            assert r_text.skipped_reason == "media_only"
-
-            r_media_link = await engine.handle_messages(
-                SOURCE_ID,
-                (
-                    FakeMessage(
-                        id=702,
-                        raw_text="foto com https://example.com no meio",
-                        media=types.MessageMediaPhoto(),
-                    ),
-                ),
-            )
-            assert r_media_link.skipped_reason == "link_blocked_media_only"
-            assert client.calls == []
-
-            r_clean_media = await engine.handle_messages(
-                SOURCE_ID,
-                (
-                    FakeMessage(
-                        id=703,
-                        raw_text="Foto limpa sem link",
-                        media=types.MessageMediaPhoto(),
-                    ),
-                ),
-            )
-            assert r_clean_media.succeeded_count == 3
-            assert all(c["drop_media_captions"] is False for c in client.calls)
-
-    async def test_confirm_reevaluates_edited_message_before_forwarding(self) -> None:
+    async def test_confirm_blocks_edited_message_if_link_added_while_ignore_links_on(
+        self,
+    ) -> None:
         class _LiveForwardClient(FakeForwardClient):
             def __init__(self, live_messages: dict[int, Any]) -> None:
                 super().__init__()
@@ -743,18 +626,13 @@ class TestForwardingEngine:
                 return [self._live_messages.get(msg_id) for msg_id in ids]
 
         opts = ProfileOptions(
-            only_links=False,
-            drop_author=False,
+            ignore_links=True,
             confirm_before_forward=True,
             forward_delay_seconds=0.0,
         )
         with _seed_store(opts) as store:
             live: dict[int, Any] = {
-                801: FakeMessage(
-                    id=801,
-                    raw_text="Descrição editada sem link!",
-                    media=types.MessageMediaPhoto(),
-                )
+                801: FakeMessage(id=801, raw_text="Agora com https://example.com")
             }
             client = _LiveForwardClient(live_messages=live)
             engine = ForwardingEngine(
@@ -764,22 +642,622 @@ class TestForwardingEngine:
                 sleep=_noop_sleep,
             )
 
-            # Originally sent with vt.tiktok.com caption -> pending has drop_media_captions=True.
             r1 = await engine.handle_messages(
                 SOURCE_ID,
-                (
-                    FakeMessage(
-                        id=801,
-                        raw_text="https://vt.tiktok.com/abc",
-                        media=types.MessageMediaPhoto(),
-                    ),
-                ),
+                (FakeMessage(id=801, raw_text="Sem link inicialmente"),),
             )
             assert r1.pending_token == 1
-            pending = engine.get_pending(1)
-            assert pending is not None and pending.drop_media_captions is True
 
-            # User edited caption to remove vt.tiktok.com before confirming -> caption preserved!
             _, _, fwd = await engine.confirm_pending(1)
-            assert fwd is not None and fwd.succeeded_count == 3
-            assert all(c["drop_media_captions"] is False for c in client.calls)
+            assert fwd is not None
+            assert fwd.skipped_reason == "link_ignored"
+            assert client.calls == []
+
+
+class _ReactionForwardClient(FakeForwardClient):
+    """Fake Telethon client supporting get_messages, self-repost return values, and raw RPCs."""
+
+    OWNER_ID = 111
+
+    def __init__(
+        self,
+        messages_by_id: dict[int, FakeMessage],
+        *,
+        full_reactions_rpc: dict[int, types.MessageReactions] | None = None,
+    ) -> None:
+        super().__init__()
+        self.messages_by_id = dict(messages_by_id)
+        self._full_reactions_rpc = full_reactions_rpc or {}
+        self._next_id = max(messages_by_id.keys(), default=1000) + 100
+        self.owner_user = types.User(id=self.OWNER_ID, first_name="Dono", bot=False)
+
+    async def get_messages(self, entity: Any, *, ids: int | list[int]) -> Any:
+        if isinstance(ids, list):
+            return [self.messages_by_id.get(msg_id) for msg_id in ids]
+        return self.messages_by_id.get(ids)
+
+    async def __call__(self, request: Any) -> Any:
+        msg_ids = list(getattr(request, "id", ()))
+        updates: list[Any] = []
+        for msg_id in msg_ids:
+            reactions = self._full_reactions_rpc.get(msg_id)
+            if reactions is not None:
+                updates.append(
+                    types.UpdateMessageReactions(
+                        peer=types.PeerChannel(channel_id=1000000001),
+                        msg_id=msg_id,
+                        reactions=reactions,
+                    )
+                )
+        return types.Updates(updates=updates, users=[], chats=[], date=0, seq=0)
+
+    async def forward_messages(
+        self,
+        *,
+        entity: Any,
+        messages: int | list[int],
+        from_peer: Any,
+        drop_author: bool,
+        drop_media_captions: bool = False,
+    ) -> Any:
+        await super().forward_messages(
+            entity=entity,
+            messages=messages,
+            from_peer=from_peer,
+            drop_author=drop_author,
+            drop_media_captions=drop_media_captions,
+        )
+        target_id = self._extract_peer_id(entity)
+        if target_id != SOURCE_ID:
+            return []
+
+        single = isinstance(messages, int)
+        src_ids = [messages] if isinstance(messages, int) else list(messages)
+        new_group_id = (self._next_id * 10) if len(src_ids) > 1 else None
+        created: list[FakeMessage] = []
+        for src_id in src_ids:
+            original = self.messages_by_id[src_id]
+            self._next_id += 1
+            strip_caption = drop_media_captions and original.media is not None
+            repost = FakeMessage(
+                id=self._next_id,
+                raw_text="" if strip_caption else original.raw_text,
+                out=True,
+                sender_id=self.OWNER_ID,
+                sender=self.owner_user,
+                grouped_id=new_group_id,
+                entities=None if strip_caption else original.entities,
+                web_page=None if strip_caption else original.web_page,
+                media=original.media,
+                reply_markup=None if strip_caption else original.reply_markup,
+            )
+            self.messages_by_id[repost.id] = repost
+            created.append(repost)
+        return created[0] if single else created
+
+
+def _reaction_update(
+    *,
+    msg_id: int,
+    emojis: list[str],
+    chosen: set[str] | None = None,
+    my_emojis: set[str] | None = None,
+    min_flag: bool = False,
+    channel_id: int = 1000000001,
+) -> types.UpdateMessageReactions:
+    chosen_set = chosen if chosen is not None else set(emojis)
+    my_set = my_emojis if my_emojis is not None else set(chosen_set)
+    results = [
+        types.ReactionCount(
+            reaction=types.ReactionEmoji(emoticon=em),
+            count=1,
+            chosen_order=(idx if (not min_flag and em in chosen_set) else None),
+        )
+        for idx, em in enumerate(emojis)
+    ]
+    recent = [
+        types.MessagePeerReaction(
+            peer_id=types.PeerUser(user_id=111 if em in my_set else 777),
+            date=None,
+            reaction=types.ReactionEmoji(emoticon=em),
+            my=(True if (not min_flag and em in my_set) else None),
+        )
+        for em in emojis
+    ]
+    return types.UpdateMessageReactions(
+        peer=types.PeerChannel(channel_id=channel_id),
+        msg_id=msg_id,
+        reactions=types.MessageReactions(
+            results=results,
+            min=True if min_flag else None,
+            recent_reactions=recent,
+        ),
+    )
+
+
+class TestReactionRepost:
+    async def test_reaction_on_bot_media_reposts_without_tag_and_forwards(self) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        bot_media = FakeMessage(
+            id=500,
+            raw_text="Vídeo baixado",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=types.MessageMediaEmpty(),
+        )
+        opts = ProfileOptions(
+            ignore_links=True,
+            ignore_bots=True,
+            confirm_before_forward=False,
+            forward_delay_seconds=0.0,
+        )
+        with _seed_store(opts) as store:
+            client = _ReactionForwardClient({500: bot_media})
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # Original bot message is ignored because ignore_bots=True.
+            initial = await engine.handle_messages(SOURCE_ID, (bot_media,))
+            assert initial.skipped_reason == "bot_sender"
+            assert client.calls == []
+
+            # Owner reacts 👍 -> reposted to control group with drop_author=True and forwarded!
+            result = await engine.handle_reaction_update(
+                _reaction_update(msg_id=500, emojis=["👍"])
+            )
+            assert result is not None
+            assert result.skipped_reason is None
+            assert result.succeeded_count == 3
+
+            # First call is the self-repost into control group with drop_author + no caption.
+            assert len(client.calls) == 4
+            repost_call = client.calls[0]
+            assert repost_call["target_id"] == SOURCE_ID
+            assert repost_call["messages"] == 500
+            assert repost_call["drop_author"] is True
+            assert repost_call["drop_media_captions"] is True
+
+            # Subsequent 3 calls forward the NEW reposted message ID (caption already stripped).
+            reposted_id = result.message_ids[0]
+            assert reposted_id != 500
+            assert client.messages_by_id[reposted_id].raw_text == ""
+            assert all(c["messages"] == reposted_id for c in client.calls[1:])
+
+            # If Telethon also pushes a NewMessage for the reposted ID, dedup prevents double-send.
+            dup = await engine.handle_messages(
+                SOURCE_ID,
+                (client.messages_by_id[reposted_id],),
+            )
+            assert dup.skipped_reason == "duplicate"
+            assert len(client.calls) == 4
+
+    async def test_reaction_on_bot_media_respects_confirm_before_forward(self) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        bot_media = FakeMessage(
+            id=510,
+            raw_text="Clipe",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=types.MessageMediaEmpty(),
+        )
+        opts = ProfileOptions(
+            ignore_links=True,
+            ignore_bots=True,
+            confirm_before_forward=True,
+            forward_delay_seconds=0.0,
+        )
+        requested: list[PendingConfirmation] = []
+
+        async def on_confirm(pending: PendingConfirmation) -> None:
+            requested.append(pending)
+
+        with _seed_store(opts) as store:
+            client = _ReactionForwardClient({510: bot_media})
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                on_confirmation_requested=on_confirm,
+                sleep=_noop_sleep,
+            )
+
+            result = await engine.handle_reaction_update(
+                _reaction_update(msg_id=510, emojis=["🔥"])
+            )
+            assert result is not None
+            assert result.skipped_reason == "awaiting_confirmation"
+            assert result.pending_token == 1
+            assert len(requested) == 1
+            # Only the repost into the control group ran so far — NOT sent to targets yet!
+            assert len(client.calls) == 1
+            assert client.calls[0]["target_id"] == SOURCE_ID
+            assert client.calls[0]["drop_author"] is True
+            assert client.calls[0]["drop_media_captions"] is True
+
+            # User can confirm (or cancel) the reposted message.
+            _, _, fwd = await engine.confirm_pending(1)
+            assert fwd is not None
+            assert fwd.succeeded_count == 3
+            assert len(client.calls) == 4
+
+    async def test_reaction_strips_link_caption_on_media_but_ignores_text_only_link(
+        self,
+    ) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        bot_media_with_link_caption = FakeMessage(
+            id=520,
+            raw_text="Baixado via https://example.com/bot",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=types.MessageMediaEmpty(),
+        )
+        bot_text_only_with_link = FakeMessage(
+            id=521,
+            raw_text="Apenas texto https://example.com/bot",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=None,
+        )
+        opts = ProfileOptions(
+            ignore_links=True,
+            ignore_bots=True,
+            forward_delay_seconds=0.0,
+        )
+        with _seed_store(opts) as store:
+            client = _ReactionForwardClient(
+                {520: bot_media_with_link_caption, 521: bot_text_only_with_link}
+            )
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # Media caption containing a link is stripped on repost -> passes ignore_links!
+            res_media = await engine.handle_reaction_update(
+                _reaction_update(msg_id=520, emojis=["👍"])
+            )
+            assert res_media is not None
+            assert res_media.skipped_reason is None
+            assert res_media.succeeded_count == 3
+            assert client.calls[0]["target_id"] == SOURCE_ID
+            assert client.calls[0]["drop_author"] is True
+            assert client.calls[0]["drop_media_captions"] is True
+            assert client.messages_by_id[res_media.message_ids[0]].raw_text == ""
+
+            # Text-only message keeps its link text -> ignore_links still blocks forwarding.
+            res_text = await engine.handle_reaction_update(
+                _reaction_update(msg_id=521, emojis=["👍"])
+            )
+            assert res_text is not None
+            assert res_text.skipped_reason == "link_ignored"
+            assert len(client.calls) == 5  # 4 from media + 1 repost (0 target forwards for text)
+
+    async def test_reaction_on_bot_album_reposts_full_album(self) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        m1 = FakeMessage(
+            id=601, raw_text="Álbum", sender_id=55555, sender=downloader_bot, grouped_id=77
+        )
+        m2 = FakeMessage(
+            id=602, raw_text="", sender_id=55555, sender=downloader_bot, grouped_id=77
+        )
+        m3 = FakeMessage(
+            id=603, raw_text="", sender_id=55555, sender=downloader_bot, grouped_id=77
+        )
+        unrelated = FakeMessage(id=604, raw_text="Outro", sender_id=55555, sender=downloader_bot)
+
+        opts = ProfileOptions(ignore_links=True, ignore_bots=True, forward_delay_seconds=0.0)
+        with _seed_store(opts) as store:
+            client = _ReactionForwardClient({601: m1, 602: m2, 603: m3, 604: unrelated})
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # Owner reacts on the second photo of the album.
+            result = await engine.handle_reaction_update(
+                _reaction_update(msg_id=602, emojis=["👍"])
+            )
+            assert result is not None
+            assert result.succeeded_count == 3
+            assert client.calls[0]["target_id"] == SOURCE_ID
+            assert client.calls[0]["messages"] == [601, 602, 603]
+            assert client.calls[0]["drop_author"] is True
+            assert client.calls[0]["drop_media_captions"] is True
+            assert len(result.message_ids) == 3
+
+    async def test_reaction_guards_ignore_removal_other_users_own_bot_and_non_bots(self) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        own_control_bot = types.User(id=BOT_USER_ID, first_name="Share4AllBot", bot=True)
+        human = types.User(id=111, first_name="Dono", bot=False)
+
+        messages = {
+            701: FakeMessage(
+                id=701, raw_text="Bot externo", sender_id=55555, sender=downloader_bot
+            ),
+            702: FakeMessage(
+                id=702, raw_text="Painel", sender_id=BOT_USER_ID, sender=own_control_bot
+            ),
+            703: FakeMessage(id=703, raw_text="Minha msg", out=True, sender_id=111, sender=human),
+            704: FakeMessage(id=704, raw_text="/menu", sender_id=55555, sender=downloader_bot),
+        }
+        opts = ProfileOptions(ignore_links=True, ignore_bots=True, forward_delay_seconds=0.0)
+        with _seed_store(opts) as store:
+            client = _ReactionForwardClient(messages)
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # Another user reacts (owner has no reaction) -> ignored.
+            r_other = await engine.handle_reaction_update(
+                _reaction_update(msg_id=701, emojis=["❤️"], chosen=set(), my_emojis=set())
+            )
+            assert r_other is None
+            assert client.calls == []
+
+            # Owner reacts 👍 -> triggers once.
+            r_first = await engine.handle_reaction_update(
+                _reaction_update(msg_id=701, emojis=["👍"])
+            )
+            assert r_first is not None and r_first.succeeded_count == 3
+            assert len(client.calls) == 4
+
+            # Someone else adds ❤️ while owner's 👍 stays -> must NOT re-trigger.
+            r_extra = await engine.handle_reaction_update(
+                _reaction_update(
+                    msg_id=701,
+                    emojis=["👍", "❤️"],
+                    chosen={"👍"},
+                    my_emojis={"👍"},
+                )
+            )
+            assert r_extra is None
+            assert len(client.calls) == 4
+
+            # Owner removes 👍 -> must NOT trigger.
+            r_removed = await engine.handle_reaction_update(
+                _reaction_update(msg_id=701, emojis=[], chosen=set(), my_emojis=set())
+            )
+            assert r_removed is None
+            assert len(client.calls) == 4
+
+            # Share4All's own bot message, human message, and slash command -> all ignored.
+            for ignored_id in (702, 703, 704):
+                ignored_res = await engine.handle_reaction_update(
+                    _reaction_update(msg_id=ignored_id, emojis=["👍"])
+                )
+                assert ignored_res is None
+            assert len(client.calls) == 4
+
+            # Different chat or paused -> ignored.
+            other_chat = await engine.handle_reaction_update(
+                _reaction_update(msg_id=701, emojis=["🔥"], channel_id=9999999999)
+            )
+            assert other_chat is None
+            store.set_paused(True)
+            paused_res = await engine.handle_reaction_update(
+                _reaction_update(msg_id=701, emojis=["🔥"])
+            )
+            assert paused_res is None
+            assert len(client.calls) == 4
+
+    async def test_min_reaction_update_fetches_full_reactions_before_reposting(self) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        full_reactions = types.MessageReactions(
+            results=[
+                types.ReactionCount(
+                    reaction=types.ReactionEmoji(emoticon="👍"),
+                    count=1,
+                    chosen_order=0,
+                )
+            ],
+            recent_reactions=[],
+        )
+        bot_msg = FakeMessage(
+            id=810,
+            raw_text="Arquivo",
+            sender_id=55555,
+            sender=downloader_bot,
+            reactions=types.MessageReactions(results=[], min=True),
+        )
+        opts = ProfileOptions(ignore_links=True, ignore_bots=True, forward_delay_seconds=0.0)
+        with _seed_store(opts) as store:
+            client = _ReactionForwardClient(
+                {810: bot_msg},
+                full_reactions_rpc={810: full_reactions},
+            )
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # Supergroup pushes min=True without chosen_order/my; engine fetches full reactions.
+            res = await engine.handle_reaction_update(
+                _reaction_update(msg_id=810, emojis=["👍"], min_flag=True)
+            )
+            assert res is not None
+            assert res.succeeded_count == 3
+            assert client.calls[0]["target_id"] == SOURCE_ID
+            assert client.calls[0]["drop_author"] is True
+            assert client.calls[0]["drop_media_captions"] is True
+
+    async def test_migrated_basic_group_auto_syncs_and_processes_reaction(self) -> None:
+        legacy_basic_id = -5550001
+        migrated_supergroup_id = SOURCE_ID
+
+        class _MigratedPeerDir(FakePeerDir):
+            async def resolve_peer_id(
+                self,
+                peer_id: int,
+                *,
+                use_cached: bool = True,
+                refresh_on_miss: bool = True,
+            ) -> ResolvedPeer:
+                if peer_id == legacy_basic_id:
+                    return self._peers[migrated_supergroup_id]
+                return await super().resolve_peer_id(
+                    peer_id,
+                    use_cached=use_cached,
+                    refresh_on_miss=refresh_on_miss,
+                )
+
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        bot_media = FakeMessage(
+            id=4,
+            raw_text="Com link https://example.com",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=types.MessageMediaEmpty(),
+        )
+        opts = ProfileOptions(ignore_links=True, ignore_bots=True, forward_delay_seconds=0.0)
+        with _seed_store(opts) as store:
+            # Simulate SQLite still holding the legacy basic-group ID after migration.
+            store.set_source_chat(legacy_basic_id, str(legacy_basic_id), "Grupo Origem")
+            peers = _MigratedPeerDir()
+            client = _ReactionForwardClient({4: bot_media})
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=peers,  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # Reaction arrives from the migrated supergroup -> auto-syncs SQLite & reposts cleanly!
+            res = await engine.handle_reaction_update(
+                _reaction_update(msg_id=4, emojis=["👏"])
+            )
+            assert res is not None
+            assert res.succeeded_count == 3
+            synced = store.get_source_chat()
+            assert synced is not None
+            assert synced.peer_id == migrated_supergroup_id
+            assert client.calls[0]["target_id"] == migrated_supergroup_id
+            assert client.calls[0]["drop_author"] is True
+            assert client.calls[0]["drop_media_captions"] is True
+
+        # Also verify startup sync helper directly.
+        with _seed_store(opts) as store2:
+            store2.set_source_chat(legacy_basic_id, str(legacy_basic_id), "Grupo Origem")
+            synced2 = await sync_migrated_source_chat(
+                store2,
+                _MigratedPeerDir(),  # type: ignore[arg-type]
+            )
+            assert synced2 is not None
+            assert synced2.peer_id == migrated_supergroup_id
+            stored = store2.get_source_chat()
+            assert stored is not None and stored.peer_id == migrated_supergroup_id
+
+    async def test_edited_event_and_bot_reaction_update_repost_without_duplicates(self) -> None:
+        downloader_bot = types.User(id=55555, first_name="DownloaderBot", bot=True)
+        reactions_obj = types.MessageReactions(
+            results=[
+                types.ReactionCount(
+                    reaction=types.ReactionEmoji(emoticon="🔥"),
+                    count=1,
+                    chosen_order=0,
+                )
+            ],
+            recent_reactions=[],
+        )
+        msg_edit = FakeMessage(
+            id=901,
+            raw_text="Legenda spam",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=types.MessageMediaEmpty(),
+            reactions=reactions_obj,
+        )
+        msg_bot_upd = FakeMessage(
+            id=902,
+            raw_text="Outra legenda",
+            sender_id=55555,
+            sender=downloader_bot,
+            media=types.MessageMediaEmpty(),
+        )
+        opts = ProfileOptions(ignore_links=True, ignore_bots=True, forward_delay_seconds=0.0)
+        with _seed_store(opts) as store:
+            client = _ReactionForwardClient({901: msg_edit, 902: msg_bot_upd})
+            engine = ForwardingEngine(
+                client=client,
+                store=store,
+                peers=FakePeerDir(),  # type: ignore[arg-type]
+                owner_user_id=111,
+                ignored_sender_ids=frozenset({BOT_USER_ID}),
+                sleep=_noop_sleep,
+            )
+
+            # Path 1: MessageEdited carrying new reaction triggers once.
+            edit_res = await engine.handle_edited_message_reactions(
+                FakeNewMessageEvent(chat_id=SOURCE_ID, message=msg_edit)
+            )
+            assert edit_res is not None
+            assert edit_res.succeeded_count == 3
+            assert len(client.calls) == 4
+
+            # Duplicate UpdateMessageReactions for same emoji on msg 901 must NOT re-trigger.
+            dup_raw = await engine.handle_reaction_update(
+                _reaction_update(msg_id=901, emojis=["🔥"])
+            )
+            assert dup_raw is None
+            assert len(client.calls) == 4
+
+            # Path 2: UpdateBotMessageReaction from another actor is ignored.
+            other_actor_upd = types.UpdateBotMessageReaction(
+                peer=types.PeerChannel(channel_id=1000000001),
+                msg_id=902,
+                date=None,
+                actor=types.PeerUser(user_id=777),
+                old_reactions=[],
+                new_reactions=[types.ReactionEmoji(emoticon="👍")],
+                qts=1,
+            )
+            assert await engine.handle_bot_reaction_update(other_actor_upd) is None
+            assert len(client.calls) == 4
+
+            # Path 2: UpdateBotMessageReaction from owner triggers repost once.
+            owner_bot_upd = types.UpdateBotMessageReaction(
+                peer=types.PeerChannel(channel_id=1000000001),
+                msg_id=902,
+                date=None,
+                actor=types.PeerUser(user_id=111),
+                old_reactions=[],
+                new_reactions=[types.ReactionEmoji(emoticon="👍")],
+                qts=2,
+            )
+            bot_res = await engine.handle_bot_reaction_update(owner_bot_upd)
+            assert bot_res is not None
+            assert bot_res.succeeded_count == 3
+            assert len(client.calls) == 8
+
+            # Subsequent UpdateMessageReactions for same reaction on msg 902 is deduplicated.
+            dup_after_bot = await engine.handle_reaction_update(
+                _reaction_update(msg_id=902, emojis=["👍"])
+            )
+            assert dup_after_bot is None
+            assert len(client.calls) == 8

@@ -61,7 +61,7 @@ def test_format_profiles_overview_displays_source_active_and_options() -> None:
     assert "Grupo Controle" in overview
     assert "[*] Tech" in overview
     assert "Destino" in overview
-    assert "only_links=True" in overview
+    assert "ignore_links=False" in overview
     assert "drop_author=True" in overview
 
 
@@ -85,12 +85,12 @@ def test_cli_parser_supports_all_subcommands() -> None:
     assert args_login.export_string is True
 
     args_cfg = parser.parse_args(
-        ["profile", "config", "Tech", "--only-links", "false", "--delay", "1.5"]
+        ["profile", "config", "Tech", "--ignore-links", "true", "--delay", "1.5"]
     )
     assert args_cfg.command == "profile"
     assert args_cfg.profile_command == "config"
     assert args_cfg.name == "Tech"
-    assert args_cfg.only_links == "false"
+    assert args_cfg.ignore_links == "true"
     assert args_cfg.delay == 1.5
 
 
@@ -112,9 +112,7 @@ def test_offline_profile_cli_commands_persist_in_sqlite(
                 "profile",
                 "config",
                 "Tech",
-                "--only-links",
-                "false",
-                "--only-media",
+                "--ignore-links",
                 "true",
                 "--drop-author",
                 "false",
@@ -137,8 +135,7 @@ def test_offline_profile_cli_commands_persist_in_sqlite(
         snap = store.snapshot()
         assert [p.name for p in snap.profiles] == ["Tech"]
         assert snap.active_profile is not None
-        assert snap.active_profile.options.only_links is False
-        assert snap.active_profile.options.only_media is True
+        assert snap.active_profile.options.ignore_links is True
         assert snap.active_profile.options.drop_author is False
         assert snap.active_profile.options.ignore_bots is True
         assert snap.active_profile.options.confirm_before_forward is True

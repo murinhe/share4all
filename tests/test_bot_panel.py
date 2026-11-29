@@ -202,13 +202,13 @@ class TestBotPanelAuthorization:
 
             # Non-owner button click gets alert and mutates nothing.
             cb_evt = FakeCallbackEvent(
-                CONTROL_GROUP_ID, OTHER_USER_ID, f"tg:{profile.id}:ol".encode(), [], []
+                CONTROL_GROUP_ID, OTHER_USER_ID, f"tg:{profile.id}:il".encode(), [], []
             )
             await panel._on_callback(cb_evt)
             assert cb_evt.edits == []
             assert cb_evt.answers == [("Acesso restrito ao dono da conta.", True)]
             reloaded = store.get_profile_by_id(profile.id)
-            assert reloaded is not None and reloaded.options.only_links is True
+            assert reloaded is not None and reloaded.options.ignore_links is False
 
 
 class TestBotPanelWorkflows:
@@ -262,8 +262,8 @@ class TestBotPanelWorkflows:
             assert {t.peer_id for t in reloaded_tech.targets} == {2001, -1002000000009}
 
             # 5. Toggle per-profile options via inline buttons.
-            cb_ol = FakeCallbackEvent(
-                CONTROL_GROUP_ID, OWNER_ID, f"tg:{tech.id}:ol".encode(), [], []
+            cb_il = FakeCallbackEvent(
+                CONTROL_GROUP_ID, OWNER_ID, f"tg:{tech.id}:il".encode(), [], []
             )
             cb_da = FakeCallbackEvent(
                 CONTROL_GROUP_ID, OWNER_ID, f"tg:{tech.id}:da".encode(), [], []
@@ -271,13 +271,13 @@ class TestBotPanelWorkflows:
             cb_dl = FakeCallbackEvent(
                 CONTROL_GROUP_ID, OWNER_ID, f"dl:{tech.id}".encode(), [], []
             )
-            await panel._on_callback(cb_ol)
+            await panel._on_callback(cb_il)
             await panel._on_callback(cb_da)
             await panel._on_callback(cb_dl)
 
             reloaded_tech = store.get_profile_by_id(tech.id)
             assert reloaded_tech is not None
-            assert reloaded_tech.options.only_links is False
+            assert reloaded_tech.options.ignore_links is True
             assert reloaded_tech.options.drop_author is False
             assert reloaded_tech.options.forward_delay_seconds == 1.0
 
@@ -392,14 +392,12 @@ class TestBotPanelWorkflows:
                 messages: int | list[int],
                 from_peer: Any,
                 drop_author: bool,
-                drop_media_captions: bool = False,
             ) -> list[Any]:
                 self.forwarded.append(
                     {
                         "entity": entity,
                         "messages": messages,
                         "drop_author": drop_author,
-                        "drop_media_captions": drop_media_captions,
                     }
                 )
                 return []
@@ -502,12 +500,11 @@ class TestBotPanelWorkflows:
             assert len(user_client.forwarded) == 1
             assert cb_cancel.answers[-1] == ("Envio cancelado", False)
 
-            # Toggling only_media button automatically disables only_links.
-            cb_om = FakeCallbackEvent(
-                CONTROL_GROUP_ID, OWNER_ID, f"tg:{profile.id}:om".encode(), [], []
+            # Toggling ignore_links button flips ignore_links on and off cleanly.
+            cb_il = FakeCallbackEvent(
+                CONTROL_GROUP_ID, OWNER_ID, f"tg:{profile.id}:il".encode(), [], []
             )
-            await panel._on_callback(cb_om)
-            after_om = store.get_profile_by_id(profile.id)
-            assert after_om is not None
-            assert after_om.options.only_media is True
-            assert after_om.options.only_links is False
+            await panel._on_callback(cb_il)
+            after_il = store.get_profile_by_id(profile.id)
+            assert after_il is not None
+            assert after_il.options.ignore_links is True

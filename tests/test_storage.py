@@ -29,8 +29,6 @@ class TestProfileValidationAndOptions:
             validate_profile_name(name)
 
     def test_profile_options_bounds_enforced(self) -> None:
-        with pytest.raises(StorageError, match="mutuamente exclusivos"):
-            ProfileOptions(only_links=True, only_media=True)
         with pytest.raises(StorageError):
             ProfileOptions(forward_delay_seconds=-0.1)
         with pytest.raises(StorageError):
@@ -111,21 +109,25 @@ class TestShareStore:
 
     def test_per_profile_options_independent_and_updatable(self) -> None:
         with ShareStore(":memory:") as store:
-            p1 = store.create_profile("ComLinks")
-            p2 = store.create_profile("Tudo")
+            p1 = store.create_profile("Padrao")
+            p2 = store.create_profile("SemLinks")
 
             updated = store.update_profile_options(
                 p2.id,
-                only_links=False,
+                ignore_links=True,
                 drop_author=False,
                 only_own_messages=True,
+                ignore_bots=True,
+                confirm_before_forward=True,
                 forward_delay_seconds=2.5,
                 max_flood_wait_seconds=120,
             )
             assert updated.options == ProfileOptions(
-                only_links=False,
+                ignore_links=True,
                 drop_author=False,
                 only_own_messages=True,
+                ignore_bots=True,
+                confirm_before_forward=True,
                 forward_delay_seconds=2.5,
                 max_flood_wait_seconds=120,
             )
@@ -236,24 +238,83 @@ class TestShareStore:
         with ShareStore(db_path) as store:
             profile = store.get_profile_by_name("Legado")
             assert profile is not None
-            assert profile.options.only_links is True
-            assert profile.options.only_media is False
+            assert profile.options.ignore_links is False
             assert profile.options.ignore_bots is False
             assert profile.options.confirm_before_forward is False
 
-            # Enabling only_media automatically disables only_links.
             updated = store.update_profile_options(
                 profile.id,
-                only_media=True,
+                ignore_links=True,
                 ignore_bots=True,
                 confirm_before_forward=True,
             )
-            assert updated.options.only_media is True
-            assert updated.options.only_links is False
+            assert updated.options.ignore_links is True
             assert updated.options.ignore_bots is True
             assert updated.options.confirm_before_forward is True
 
-            # Re-enabling only_links automatically disables only_media.
-            flipped_back = store.update_profile_options(profile.id, only_links=True)
-            assert flipped_back.options.only_links is True
-            assert flipped_back.options.only_media is False
+    def test_migrates_v3_database_preserving_only_media_as_ignore_links(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        db_path = tmp_path / "legacy_v3.db"
+        conn = sqlite3.connect(str(db_path))
+        with conn:
+            conn.executescript(
+                """
+                CREATE TABLE profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    only_links INTEGER NOT NULL DEFAULT 1,
+                    only_media INTEGER NOT NULL DEFAULT 0,
+                    drop_author INTEGER NOT NULL DEFAULT 1,
+                    only_own_messages INTEGER NOT NULL DEFAULT 0,
+                    ignore_bots INTEGER NOT NULL DEFAULT 0,
+                    confirm_before_forward INTEGER NOT NULL DEFAULT 0,
+                    forward_delay_seconds REAL NOT NULL DEFAULT 0.5,
+                    max_flood_wait_seconds INTEGER NOT NULL DEFAULT 60,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE app_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    source_chat_id INTEGER,
+                    source_chat_raw TEXT,
+                    source_chat_title TEXT,
+                    active_profile_id INTEGER,
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE profile_targets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL,
+                    peer_id INTEGER NOT NULL,
+                    raw_spec TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    is_public INTEGER NOT NULL DEFAULT 0,
+                    username TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(profile_id, peer_id)
+                );
+                INSERT INTO profiles (id, name, only_links, only_media, created_at, updated_at)
+                VALUES
+                    (1, 'ComMidia', 0, 1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
+                    (2, 'Normal', 1, 0, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+                INSERT INTO app_state (id, active_profile_id, paused, updated_at)
+                VALUES (1, 1, 0, '2026-01-01T00:00:00+00:00');
+                PRAGMA user_version = 3;
+                """
+            )
+        conn.close()
+
+        with ShareStore(db_path) as store:
+            migrated_media = store.get_profile_by_name("ComMidia")
+            migrated_normal = store.get_profile_by_name("Normal")
+            assert migrated_media is not None
+            assert migrated_normal is not None
+            assert migrated_media.options.ignore_links is True
+            assert migrated_normal.options.ignore_links is False
+
+            # Creating a new profile on a migrated DB must succeed cleanly.
+            created = store.create_profile("Novo", ProfileOptions(ignore_links=True))
+            assert created.options.ignore_links is True
