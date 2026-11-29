@@ -896,15 +896,37 @@ class BotControlPanel:
         try:
             await self._dispatch_callback(event, action, parts)
         except (ConfigError, StorageError, PeerResolutionError) as err:
-            await event.answer(str(err)[:190], alert=True)
+            with contextlib.suppress(errors.RPCError):
+                await event.answer(str(err)[:190], alert=True)
         except errors.MessageNotModifiedError:
-            await event.answer()
+            with contextlib.suppress(errors.RPCError):
+                await event.answer()
         except errors.RPCError as err:
-            await event.answer(f"Erro Telegram: {err}"[:190], alert=True)
+            logger.exception("Erro RPC ao processar botão %r", data)
+            with contextlib.suppress(errors.RPCError):
+                await event.answer(f"Erro Telegram: {err}"[:190], alert=True)
+        except Exception as err:
+            logger.exception("Erro inesperado ao processar botão %r", data)
+            with contextlib.suppress(errors.RPCError):
+                await event.answer(f"Erro inesperado: {err}"[:190], alert=True)
 
-    async def _safe_edit(self, event: Any, text: str, buttons: list[list[Any]]) -> None:
+    async def _safe_edit(
+        self,
+        event: Any,
+        text: str,
+        buttons: list[list[Any]] | None = None,
+    ) -> None:
+        # Telethon builds `ReplyKeyboardMarkup(rows=[])` for `[]`, which Telegram
+        # rejects on `editMessage` with `ReplyMarkupInvalidError`. Use `None` to clear.
+        normalized = buttons if buttons else None
         with contextlib.suppress(errors.MessageNotModifiedError):
-            await event.edit(text, buttons=buttons)
+            await event.edit(text, buttons=normalized)
+
+    async def _safe_delete(self, event: Any) -> None:
+        try:
+            await event.delete()
+        except errors.RPCError as err:
+            logger.warning("Não foi possível remover mensagem do botão: %s", err)
 
     async def _dispatch_callback(self, event: Any, action: str, parts: list[str]) -> None:
         if action == "m":
@@ -1012,45 +1034,41 @@ class BotControlPanel:
         if self._engine is None:
             await event.answer("Motor de encaminhamento indisponível.", alert=True)
             return
-        preview = self._engine.get_pending(token)
-        if preview is None:
-            await event.answer("Este envio já foi processado ou cancelado.")
+        pending = self._engine.claim_pending(token)
+        if pending is None:
+            await event.answer("Este envio já foi processado, cancelado ou expirou.")
+            await self._safe_delete(event)
             return
 
-        await event.answer("Confirmado! Encaminhando...")
-        await self._safe_edit(
-            event,
-            f"⏳ **[{preview.profile_name}]** Encaminhando para "
-            f"{preview.target_count} destino(s)...",
-            [],
-        )
-        pending, profile, result = await self._engine.confirm_pending(token)
-        if pending is None or result is None:
-            return
+        await event.answer("Confirmado! Iniciando envio...")
+        await self._safe_delete(event)
+
+        profile, result = await self._engine.forward_claimed(pending)
+        reply_to = pending.message_ids[0] if pending.message_ids else None
         if result.skipped_reason == "profile_deleted":
-            await self._safe_edit(
-                event,
+            await self._bot.send_message(
+                pending.source_chat_id,
                 f"❌ Perfil `{pending.profile_name}` foi removido antes da confirmação.",
-                [],
+                reply_to=reply_to,
             )
             return
         if result.skipped_reason == "no_targets":
-            await self._safe_edit(
-                event,
+            await self._bot.send_message(
+                pending.source_chat_id,
                 f"⚠️ Perfil `{pending.profile_name}` não possui destinos configurados.",
-                [],
+                reply_to=reply_to,
             )
             return
         if result.skipped_reason == "source_resolution_failed":
-            await self._safe_edit(
-                event,
+            await self._bot.send_message(
+                pending.source_chat_id,
                 "❌ Não foi possível resolver o grupo remetente para encaminhar.",
-                [],
+                reply_to=reply_to,
             )
             return
 
-        label = profile.name if profile is not None else pending.profile_name
-        await self._safe_edit(event, self._format_delivery_summary(label, result), [])
+        if profile is not None:
+            await self.notify_delivery(profile, result)
 
     async def _handle_cancel_callback(self, event: Any, *, token: int) -> None:
         if self._engine is None:
@@ -1058,10 +1076,11 @@ class BotControlPanel:
             return
         pending = self._engine.cancel_pending(token)
         if pending is None:
-            await event.answer("Este envio já foi processado ou cancelado.")
+            await event.answer("Este envio já foi processado, cancelado ou expirou.")
+            await self._safe_delete(event)
             return
-        await self._safe_edit(event, f"❌ **[{pending.profile_name}]** Envio cancelado.", [])
         await event.answer("Envio cancelado")
+        await self._safe_delete(event)
 
     def _require_profile_by_id(self, profile_id: int) -> ProfileRecord:
         profile = self._store.get_profile_by_id(profile_id)

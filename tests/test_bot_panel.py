@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from telethon import types
+from telethon import TelegramClient, errors, types
 
 from share4all.bot_panel import (
     BotControlPanel,
@@ -49,9 +49,18 @@ class FakeCallbackEvent:
     data: bytes
     edits: list[tuple[str, Any]]
     answers: list[tuple[str | None, bool]]
+    deleted: bool = False
 
     async def edit(self, text: str, *, buttons: Any = None) -> None:
+        # Enforce Telegram's real editMessage constraint: passing `buttons=[]`
+        # causes Telethon to build ReplyKeyboardMarkup, which Telegram rejects!
+        markup = TelegramClient.build_reply_markup(buttons)
+        if isinstance(markup, types.ReplyKeyboardMarkup):
+            raise errors.ReplyMarkupInvalidError(request=None)
         self.edits.append((text, buttons))
+
+    async def delete(self) -> None:
+        self.deleted = True
 
     async def answer(self, text: str | None = None, *, alert: bool = False) -> None:
         self.answers.append((text, alert))
@@ -461,20 +470,28 @@ class TestBotPanelWorkflows:
             assert cb_other.answers == [("Acesso restrito ao dono da conta.", True)]
             assert user_client.forwarded == []
 
-            # Owner tapping confirm forwards the message and edits prompt into receipt.
+            # Owner tapping confirm deletes the button message and starts forwarding.
             cb_ok = FakeCallbackEvent(CONTROL_GROUP_ID, OWNER_ID, b"cf:1", [], [])
             await panel._on_callback(cb_ok)
+            assert cb_ok.deleted is True
             assert len(user_client.forwarded) == 1
             assert user_client.forwarded[0]["messages"] == 500
-            assert "1/1" in cb_ok.edits[-1][0]
-            assert cb_ok.edits[-1][1] == []
+            assert "1/1" in bot.sent_messages[-1]["message"]
+            assert bot.sent_messages[-1]["reply_to"] == 500
 
-            # Second message cancelled via Cancel button does not forward.
+            # Stale/repeated click on already-confirmed token deletes safely without re-sending.
+            cb_repeat = FakeCallbackEvent(CONTROL_GROUP_ID, OWNER_ID, b"cf:1", [], [])
+            await panel._on_callback(cb_repeat)
+            assert cb_repeat.deleted is True
+            assert len(user_client.forwarded) == 1
+
+            # Second message cancelled via Cancel deletes button message without forwarding.
             res2 = await engine.handle_messages(
                 CONTROL_GROUP_ID, (_Msg(id=501, raw_text="https://example.com/nope"),)
             )
             assert res2.pending_token == 2
             cb_cancel = FakeCallbackEvent(CONTROL_GROUP_ID, OWNER_ID, b"cx:2", [], [])
             await panel._on_callback(cb_cancel)
+            assert cb_cancel.deleted is True
             assert len(user_client.forwarded) == 1
-            assert "cancelado" in cb_cancel.edits[-1][0].lower()
+            assert cb_cancel.answers[-1] == ("Envio cancelado", False)

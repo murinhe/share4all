@@ -192,6 +192,10 @@ class ForwardingEngine:
     def get_pending(self, token: int) -> PendingConfirmation | None:
         return self._pending.get(token)
 
+    def claim_pending(self, token: int) -> PendingConfirmation | None:
+        """Atomically remove and return a pending confirmation to prevent double-execution."""
+        return self._pending.pop(token, None)
+
     def cancel_pending(self, token: int) -> PendingConfirmation | None:
         """Atomically cancel and return a pending confirmation if still present."""
         return self._pending.pop(token, None)
@@ -219,29 +223,21 @@ class ForwardingEngine:
             self._pending.popitem(last=False)
         return pending
 
-    async def confirm_pending(
+    async def forward_claimed(
         self,
-        token: int,
-    ) -> tuple[PendingConfirmation | None, ProfileRecord | None, ForwardBatchResult | None]:
-        """Atomically consume a pending confirmation and forward the latest edited messages.
-
-        Because Telegram preserves `message_id` across edits, forwarding at
-        confirmation time always delivers the user's most recently edited content.
-        """
-        pending = self._pending.pop(token, None)
-        if pending is None:
-            return None, None, None
-
+        pending: PendingConfirmation,
+    ) -> tuple[ProfileRecord | None, ForwardBatchResult]:
+        """Forward an already-claimed pending confirmation (always sends latest edited message)."""
         profile = self._store.get_profile_by_id(pending.profile_id)
         if profile is None:
-            return pending, None, ForwardBatchResult(
+            return None, ForwardBatchResult(
                 source_chat_id=pending.source_chat_id,
                 message_ids=pending.message_ids,
                 profile_name=pending.profile_name,
                 skipped_reason="profile_deleted",
             )
         if not profile.targets:
-            return pending, profile, ForwardBatchResult(
+            return profile, ForwardBatchResult(
                 source_chat_id=pending.source_chat_id,
                 message_ids=pending.message_ids,
                 profile_name=profile.name,
@@ -263,6 +259,17 @@ class ForwardingEngine:
             result.succeeded_count,
             len(result.deliveries),
         )
+        return profile, result
+
+    async def confirm_pending(
+        self,
+        token: int,
+    ) -> tuple[PendingConfirmation | None, ProfileRecord | None, ForwardBatchResult | None]:
+        """Atomically consume a pending confirmation and forward the latest edited messages."""
+        pending = self.claim_pending(token)
+        if pending is None:
+            return None, None, None
+        profile, result = await self.forward_claimed(pending)
         return pending, profile, result
 
     def register_handlers(self) -> None:
