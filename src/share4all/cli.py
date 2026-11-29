@@ -142,6 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_env_arg(p_cfg)
     p_cfg.add_argument("name", type=str, help="Nome do perfil.")
     p_cfg.add_argument("--only-links", type=str, default=None, help="true/false")
+    p_cfg.add_argument("--only-media", type=str, default=None, help="true/false")
     p_cfg.add_argument("--drop-author", type=str, default=None, help="true/false")
     p_cfg.add_argument("--only-own", type=str, default=None, help="true/false")
     p_cfg.add_argument("--ignore-bots", type=str, default=None, help="true/false")
@@ -202,10 +203,10 @@ def format_profiles_overview(snapshot: StoreSnapshot) -> str:
         opts = profile.options
         lines.append(
             f"\n[{marker}] {profile.name} "
-            f"(only_links={opts.only_links}, drop_author={opts.drop_author}, "
-            f"only_own={opts.only_own_messages}, ignore_bots={opts.ignore_bots}, "
-            f"confirm={opts.confirm_before_forward}, delay={opts.forward_delay_seconds:g}s, "
-            f"max_flood={opts.max_flood_wait_seconds}s)"
+            f"(only_links={opts.only_links}, only_media={opts.only_media}, "
+            f"drop_author={opts.drop_author}, only_own={opts.only_own_messages}, "
+            f"ignore_bots={opts.ignore_bots}, confirm={opts.confirm_before_forward}, "
+            f"delay={opts.forward_delay_seconds:g}s, max_flood={opts.max_flood_wait_seconds}s)"
         )
         if not profile.targets:
             lines.append("    (sem destinos)")
@@ -383,6 +384,11 @@ def _cmd_profile_offline(args: argparse.Namespace, env_file: Path) -> int:
                 only_links=(
                     parse_bool_text(args.only_links, "--only-links")
                     if args.only_links is not None
+                    else None
+                ),
+                only_media=(
+                    parse_bool_text(args.only_media, "--only-media")
+                    if args.only_media is not None
                     else None
                 ),
                 drop_author=(
