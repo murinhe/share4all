@@ -11,7 +11,7 @@ Ferramenta de compartilhamento no Telegram combinando **MTProto (sua conta pesso
   - **Grupos básicos** (privados ou públicos)
   - **Supergrupos e canais** (privados ou públicos, por ID, link `t.me/c/...` ou convite `t.me/+...`)
   - **Mensagens Salvas** (`me`)
-- **Banco SQLite leve (`data/share4all.db`):** guarda o grupo remetente, todos os perfis, os destinatários de cada perfil e as opções individuais de cada perfil (`ignore_links`, `drop_author`, `only_own_messages`, `ignore_bots`, `confirm_before_forward`, `delay`, `max_flood_wait_seconds`). O `.env` guarda apenas credenciais e sessão do Telethon.
+- **Banco SQLite leve (`data/share4all.db`):** guarda o grupo remetente, todos os perfis, os destinatários de cada perfil e as opções individuais de cada perfil (`ignore_links`, `ignore_bots`, `drop_author`, `only_own_messages`, `confirm_before_forward`, `delay`, `max_flood_wait_seconds`). O `.env` guarda apenas credenciais e sessão do Telethon.
 - **Reação em mensagem de bot no grupo de controle:** ao reagir (ex.: 👍) a uma mensagem ou álbum enviado por outro bot no grupo de controle (por exemplo, um bot de download com `ignore_links` e `ignore_bots` ativados), o Share4All reencaminha essa mensagem no próprio grupo **sem a tag de encaminhamento e sem a legenda da mídia** (`drop_author=True`, `drop_media_captions=True`) e a submete ao fluxo normal do perfil ativo (podendo enviar direto, pedir confirmação ou ignorar conforme as opções do perfil).
 
 ---
@@ -58,11 +58,11 @@ Na primeira execução, o Telethon solicitará o código de login (e 2FA, se hab
 3. Crie perfis com **`/newprofile Amigos`**, **`/newprofile Tech`**, etc.
 4. Envie **`/menu`** — o bot exibe o painel com botões para:
    - **Trocar o perfil ativo** com 1 clique (todo link colado no grupo vai automaticamente para o perfil selecionado)
-   - **💬 Chats da conta**: navegar nos seus perfis privados, grupos e supergrupos e adicionar/remover com 1 clique (sem precisar copiar IDs)
-   - **📋 Destinos**: visualizar e remover destinatários do perfil ativo
-   - **⚙️ Opções**: ligar/desligar `ignore_links` (ignora totalmente mensagens que contenham links em qualquer posição), `drop_author`, `only_own`, `ignore_bots` (ignora mensagens enviadas por outros bots no grupo), `confirm` (exibe botões **✅ Confirmar envio / ❌ Cancelar** para permitir editar a mensagem antes do envio) e ajustar `delay` **por perfil**
-   - **🔍 Validar**: testar a resolução MTProto do remetente e de todos os destinos do perfil ativo
-   - **⏸ Pausar / ▶️ Retomar**: pausar envios temporariamente
+   - **Chats da conta**: navegar nos seus perfis privados, grupos e supergrupos e adicionar/remover com 1 clique (sem precisar copiar IDs)
+   - **Destinos (N)**: visualizar e remover destinatários do perfil ativo
+   - **Opções**: ligar/desligar `ignore_links` (ignora totalmente mensagens que contenham links em qualquer posição), `ignore_bots` (ignora mensagens enviadas por outros bots no grupo), `drop_author`, `only_own`, `confirm` (exibe botões **✓ Enviar / ✕ Cancelar** para permitir editar a mensagem antes do envio) e ajustar `delay` **por perfil**
+   - **Validar**: testar a resolução MTProto do remetente e de todos os destinos do perfil ativo
+   - **⏸ Pausar / ▶ Retomar**: pausar envios temporariamente
 
 ---
 
@@ -75,10 +75,10 @@ Na primeira execução, o Telethon solicitará o código de login (e 2FA, se hab
 | `/delprofile <nome>` | Remove um perfil e seus destinos |
 | `/use <nome>` ou `/use off` | Ativa um perfil ou pausa envios |
 | `/add <id/@user/link ...>` | Adiciona destino(s) ao perfil ativo (ou `/add -p <perfil> ...`) |
-| `/remove <id/@user>` | Remove destino do perfil ativo (ou `/remove -p <perfil> ...`) |
+| `/remove <id/@user ...>` | Remove destino(s) do perfil ativo (ou `/remove -p <perfil> ...`) |
 | `/targets [perfil]` | Lista destinos com botões de remoção |
-| `/chats [busca]` | Lista chats da conta pessoal com botões para adicionar/remover |
-| `/config [chave valor]` | Abre botões de opções ou altera `ignore_links`, `drop_author`, `only_own`, `ignore_bots`, `confirm`, `delay`, `max_flood` |
+| `/chats [-p perfil] [busca]` | Lista chats da conta pessoal com botões para adicionar/remover |
+| `/config [-p perfil] [chave valor]` | Abre botões de opções ou altera `ignore_links`, `ignore_bots`, `drop_author`, `only_own`, `confirm`, `delay`, `max_flood` |
 | `/check [perfil]` | Valida remetente e destinos via MTProto |
 | `/status` | Mostra estado atual e estatísticas de entregas da sessão |
 | `/pause` / `/resume` | Pausa ou retoma encaminhamentos |
@@ -105,7 +105,7 @@ uv run share4all profile delete <NOME>
 uv run share4all profile use <NOME|off>
 uv run share4all profile add <NOME> <DEST1> [DEST2 ...]
 uv run share4all profile remove <NOME> <DEST1> [DEST2 ...]
-uv run share4all profile config <NOME> [--ignore-links true|false] [--drop-author true|false] [--only-own true|false] [--ignore-bots true|false] [--confirm true|false] [--delay 0.5] [--max-flood 60]
+uv run share4all profile config <NOME> [--ignore-links true|false] [--ignore-bots true|false] [--drop-author true|false] [--only-own true|false] [--confirm true|false] [--delay 0.5] [--max-flood 60]
 ```
 
 ---
